@@ -1,1 +1,8 @@
-<nodes><node id="dummy_up" x="794.4" y="0" type="dead_end" /><node id="J107" x="449.19" y="0" type="priority" shape="449.2,0 449.18,0 449.18,20 449.2,20" keepClear="true" /><node id="J107_widen" x="397" y="0" type="priority" shape="397.01,0 396.99,0 396.99,20 397.01,20" keepClear="true" /><node id="J107_end" x="323.88" y="0" type="priority" shape="323.89,0 323.87,0 323.87,20 323.89,20" keepClear="true" /><node id="dummy_down" x="204.5" y="0" type="dead_end" /></nodes>
+<?xml version='1.0' encoding='utf-8'?>
+<nodes>
+  <node id="dummy_up" x="794.4" y="0" type="dead_end" />
+  <node id="J107" x="449.19" y="0" type="priority" shape="449.2,0 449.18,0 449.18,20 449.2,20" keepClear="true" />
+  <node id="J107_widen" x="397" y="0" type="priority" shape="397.01,0 396.99,0 396.99,20 397.01,20" keepClear="true" />
+  <node id="J107_end" x="323.88" y="0" type="priority" shape="323.89,0 323.87,0 323.87,20 323.89,20" keepClear="true" />
+  <node id="dummy_down" x="204.5" y="0" type="dead_end" />
+</nodes>

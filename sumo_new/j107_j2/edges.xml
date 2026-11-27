@@ -1,1 +1,33 @@
-<edges><edge id="E78" numLanes="5" speed="33.3333333333" priority="-1" from="dummy_up" to="J107"><lane index="0" shape="794.4,14.4 449.2,14.4" /><lane index="1" shape="794.4,11.2 449.2,11.2" /><lane index="2" shape="794.4,8.0 449.2,8.0" /><lane index="3" shape="794.4,4.8 449.2,4.8" /><lane index="4" shape="794.4,1.6 449.2,1.6" /></edge><edge id="J107_taper" numLanes="5" speed="33.3333333333" priority="-1" from="J107" to="J107_widen"><lane index="0" shape="449.18,14.4 397.01,17.6" /><lane index="1" shape="449.18,11.2 397.01,14.4" /><lane index="2" shape="449.18,8.0 397.01,8.0" /><lane index="3" shape="449.18,4.8 397.01,4.8" /><lane index="4" shape="449.18,1.6 397.01,1.6" /></edge><edge id="J107_expanded" numLanes="6" speed="33.3333333333" priority="-1" from="J107_widen" to="J107_end"><lane index="0" shape="396.99,17.6 323.89,17.6" /><lane index="1" shape="396.99,14.4 323.89,14.4" /><lane index="2" shape="396.99,11.2 323.89,11.2" /><lane index="3" shape="396.99,8.0 323.89,8.0" /><lane index="4" shape="396.99,4.8 323.89,4.8" /><lane index="5" shape="396.99,1.6 323.89,1.6" /></edge><edge id="E82" numLanes="6" speed="33.3333333333" priority="-1" from="J107_end" to="dummy_down"><lane index="0" shape="323.87,17.6 204.5,17.6" /><lane index="1" shape="323.87,14.4 204.5,14.4" /><lane index="2" shape="323.87,11.2 204.5,11.2" /><lane index="3" shape="323.87,8.0 204.5,8.0" /><lane index="4" shape="323.87,4.8 204.5,4.8" /><lane index="5" shape="323.87,1.6 204.5,1.6" /></edge></edges>
+<?xml version='1.0' encoding='utf-8'?>
+<edges>
+  <edge id="E78" numLanes="5" speed="33.3333333333" priority="-1" from="dummy_up" to="J107">
+    <lane index="0" shape="794.4,14.4 449.2,14.4" />
+    <lane index="1" shape="794.4,11.2 449.2,11.2" />
+    <lane index="2" shape="794.4,8.0 449.2,8.0" />
+    <lane index="3" shape="794.4,4.8 449.2,4.8" />
+    <lane index="4" shape="794.4,1.6 449.2,1.6" />
+  </edge>
+  <edge id="J107_taper" numLanes="5" speed="33.3333333333" priority="-1" from="J107" to="J107_widen">
+    <lane index="0" shape="449.18,14.4 397.01,17.6" />
+    <lane index="1" shape="449.18,11.2 397.01,14.4" />
+    <lane index="2" shape="449.18,8.0 397.01,8.0" />
+    <lane index="3" shape="449.18,4.8 397.01,4.8" />
+    <lane index="4" shape="449.18,1.6 397.01,1.6" />
+  </edge>
+  <edge id="J107_expanded" numLanes="6" speed="33.3333333333" priority="-1" from="J107_widen" to="J107_end">
+    <lane index="0" shape="396.99,17.6 323.89,17.6" />
+    <lane index="1" shape="396.99,14.4 323.89,14.4" />
+    <lane index="2" shape="396.99,11.2 323.89,11.2" />
+    <lane index="3" shape="396.99,8.0 323.89,8.0" />
+    <lane index="4" shape="396.99,4.8 323.89,4.8" />
+    <lane index="5" shape="396.99,1.6 323.89,1.6" />
+  </edge>
+  <edge id="E82" numLanes="6" speed="33.3333333333" priority="-1" from="J107_end" to="dummy_down">
+    <lane index="0" shape="323.87,17.6 204.5,17.6" />
+    <lane index="1" shape="323.87,14.4 204.5,14.4" />
+    <lane index="2" shape="323.87,11.2 204.5,11.2" />
+    <lane index="3" shape="323.87,8.0 204.5,8.0" />
+    <lane index="4" shape="323.87,4.8 204.5,4.8" />
+    <lane index="5" shape="323.87,1.6 204.5,1.6" />
+  </edge>
+</edges>

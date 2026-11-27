@@ -1,1 +1,19 @@
-<connections><connection from="E78" to="J107_taper" fromLane="0" toLane="0" /><connection from="E78" to="J107_taper" fromLane="1" toLane="1" /><connection from="E78" to="J107_taper" fromLane="2" toLane="2" /><connection from="E78" to="J107_taper" fromLane="3" toLane="3" /><connection from="E78" to="J107_taper" fromLane="4" toLane="4" /><connection from="J107_taper" to="J107_expanded" fromLane="0" toLane="0" /><connection from="J107_taper" to="J107_expanded" fromLane="1" toLane="1" /><connection from="J107_taper" to="J107_expanded" fromLane="2" toLane="3" /><connection from="J107_taper" to="J107_expanded" fromLane="3" toLane="4" /><connection from="J107_taper" to="J107_expanded" fromLane="4" toLane="5" /><connection from="J107_expanded" to="E82" fromLane="0" toLane="0" /><connection from="J107_expanded" to="E82" fromLane="1" toLane="1" /><connection from="J107_expanded" to="E82" fromLane="2" toLane="2" /><connection from="J107_expanded" to="E82" fromLane="3" toLane="3" /><connection from="J107_expanded" to="E82" fromLane="4" toLane="4" /><connection from="J107_expanded" to="E82" fromLane="5" toLane="5" /></connections>
+<?xml version='1.0' encoding='utf-8'?>
+<connections>
+  <connection from="E78" to="J107_taper" fromLane="0" toLane="0" />
+  <connection from="E78" to="J107_taper" fromLane="1" toLane="1" />
+  <connection from="E78" to="J107_taper" fromLane="2" toLane="2" />
+  <connection from="E78" to="J107_taper" fromLane="3" toLane="3" />
+  <connection from="E78" to="J107_taper" fromLane="4" toLane="4" />
+  <connection from="J107_taper" to="J107_expanded" fromLane="0" toLane="0" />
+  <connection from="J107_taper" to="J107_expanded" fromLane="1" toLane="1" />
+  <connection from="J107_taper" to="J107_expanded" fromLane="2" toLane="3" />
+  <connection from="J107_taper" to="J107_expanded" fromLane="3" toLane="4" />
+  <connection from="J107_taper" to="J107_expanded" fromLane="4" toLane="5" />
+  <connection from="J107_expanded" to="E82" fromLane="0" toLane="0" />
+  <connection from="J107_expanded" to="E82" fromLane="1" toLane="1" />
+  <connection from="J107_expanded" to="E82" fromLane="2" toLane="2" />
+  <connection from="J107_expanded" to="E82" fromLane="3" toLane="3" />
+  <connection from="J107_expanded" to="E82" fromLane="4" toLane="4" />
+  <connection from="J107_expanded" to="E82" fromLane="5" toLane="5" />
+</connections>
