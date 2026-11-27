@@ -107,6 +107,19 @@ python -m src.envs.sumo_detectors \
 
 SUMO 1.18.0 上已用同一实测 Easy 路线并行验证两个 600 s 运行。每次均由 TraCI 核对 44 个 ID、车道、位置，并验证各 E1 分别输出两个完整的 300 s 区间。通过量是按各个检测器累计的车辆通过事件。
 
+### J107 候选路网 J2
+
+[J2 路网](sumo_new/j107_j2/Antwerp.j107-j2.net.xml)用于背景交通对照。J2 用五车道普通过渡段和六车道普通道路段代替 J107 的长内部连接，保留各直行路径 125.36 m 的里程、D1/D2 可达性和现有 E1。实验保留 `lateral-resolution=0.8`。现有 SUMO 配置仍加载原网。
+
+版本化的[生成配置](sumo_new/j107_j2/fragment.netccfg)引用同目录的节点、道路和连接定义。可用 SUMO 1.18.0 的 `netconvert` 生成局部连接，再由脚本合成完整候选路网并校验 SHA-256。
+
+```bash
+mkdir -p tmp/ai/j107-build
+python -B -m src.envs.build_antwerp_j107 \
+  --original sumo_new/Antwerp.net.xml \
+  --output tmp/ai/j107-build/Antwerp.j107-j2.net.xml
+```
+
 ## 场景与控制
 
 | 场景 | Ego 配置出发速度 | 背景车入网速度配置 |

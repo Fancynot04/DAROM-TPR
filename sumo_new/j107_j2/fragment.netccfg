@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<configuration>
+  <input>
+    <node-files value="nodes.xml"/>
+    <edge-files value="edges.xml"/>
+    <connection-files value="connections.xml"/>
+  </input>
+  <processing>
+    <no-turnarounds value="true"/>
+  </processing>
+  <projection>
+    <offset.disable-normalization value="true"/>
+  </projection>
+</configuration>
