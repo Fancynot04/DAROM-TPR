@@ -256,7 +256,7 @@ def sample_scenario(parent, counts, bucket_s, rng):
             for row in rebalance(groups[key], sample_group(groups[key], count, levels, rng), levels, rng)]
 
 
-def write_route(path, rows, types):
+def write_route(path, rows, types, *, depart_lane=None, length_category_key="observedLengthCategory"):
     root = ET.Element("routes")
     used = {row["type_id"]: row for row in rows}
     for key, row in sorted(used.items()):
@@ -264,11 +264,12 @@ def write_route(path, rows, types):
         attrs = {k: v for k, v in details.items() if k not in ("pcu", "paper_type")}
         element = ET.SubElement(root, "vType", id=key, length=f"{row['length_dm_clean'] / 10:.1f}",
                                 speedFactor="1", **attrs)
-        ET.SubElement(element, "param", key="observedLengthCategory", value=row["length_category"])
+        ET.SubElement(element, "param", key=length_category_key, value=row["length_category"])
         ET.SubElement(element, "param", key="pcu", value=str(details["pcu"]))
     for row in sorted(rows, key=lambda r: (r["departure"], r["id"])):
         ET.SubElement(root, "trip", id=row["id"], type=row["type_id"], depart=f"{row['departure']:.1f}",
-                      departLane=row["sumo_lane"].rsplit("_", 1)[1], departPos="base",
+                      departLane=depart_lane if depart_lane is not None else row["sumo_lane"].rsplit("_", 1)[1],
+                      departPos="base",
                       departSpeed=row["speed_mps_clean"], **{"from": row["origin"], "to": row["dest"]})
     write_xml(path, root)
 

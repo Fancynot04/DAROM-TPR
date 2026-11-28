@@ -1,0 +1,259 @@
+schema_version: 1
+status: frozen_statistical_j2_v1
+fit:
+  fit_days:
+  - 20220901
+  - 20220905
+  - 20220914
+  - 20220917
+  - 20220919
+  held_out_days:
+  - 20220916
+  flow_vehicle_arrival_windows: 45
+  source_range_veh_h:
+  - 3000
+  - 6200
+  od_quality: conditional_expansion per origin; no accepted O1 row inside operating
+    band
+  od_windows_per_origin:
+    O1: 13
+    O2: 33
+    O3: 40
+  od_origin_1_transfer_interval_veh_h:
+  - 6200
+  - 7000
+  window_catalog: flow-windows.csv
+shared:
+  origin_probability:
+    O1: 0.5378068677308246
+    O2: 0.3271570189582956
+    O3: 0.13503611331087978
+  od_probability_given_origin:
+    O1:
+      D1: 0.4581762084333219
+      D2: 0.4753171066163867
+      D3: 0.0665066849502914
+    O2:
+      D1: 0.3046315706205751
+      D2: 0.5678123640390776
+      D3: 0.12755606534034727
+    O3:
+      D1: 0.16128506196999348
+      D2: 0.5952380952380952
+      D3: 0.24347684279191129
+  vehicle_class_probability_given_origin:
+    O1:
+      Motorcycle: 0.004630368832827718
+      Car/Van: 0.8473220146539642
+      Rigid lorry: 0.025192044990863447
+      Trailer/Bus: 0.12285557152234464
+    O2:
+      Motorcycle: 0.0032080258975181546
+      Car/Van: 0.813788678584969
+      Rigid lorry: 0.03668815071888944
+      Trailer/Bus: 0.14631514479862345
+    O3:
+      Motorcycle: 0.0031795379071574933
+      Car/Van: 0.9662262417861938
+      Rigid lorry: 0.0153324383522928
+      Trailer/Bus: 0.015261781954355966
+  vehicle_joint_pool:
+    file: vehicle-joint-pool.csv.gz
+    sha256: 0af14965167285b29433ea151c3d96294518fadb529dbda56b99016f4068a0a6
+    condition: origin
+    return_sample_fields:
+    - kind
+    - length_m
+    - depart_speed_mps
+    weight: count
+  desired_speed:
+    speedFactor: 1
+    maxSpeed_policy: fixed_audited_vType
+    speedDev: inherit_original_versioned_defaults
+    free_flow_proxy_used_as_input: false
+  vehicle_dynamics:
+    motorbike:
+      vClass: motorcycle
+      width: '0.8'
+      maxSpeed: '33.3333333333'
+      accel: '5.0'
+      decel: '7.0'
+      sigma: '0.5'
+      guiShape: motorcycle
+    car:
+      vClass: passenger
+      width: '1.8'
+      maxSpeed: '33.3333333333'
+      accel: '2.6'
+      decel: '4.5'
+      sigma: '0.5'
+      guiShape: passenger/sedan
+    light_unresolved:
+      vClass: passenger
+      width: '1.8'
+      maxSpeed: '33.3333333333'
+      accel: '2.6'
+      decel: '4.5'
+      sigma: '0.5'
+      guiShape: passenger/sedan
+    rigid_lorry:
+      vClass: truck
+      width: '2.4'
+      maxSpeed: '25'
+      accel: '1.2'
+      decel: '3.5'
+      sigma: '0.5'
+      guiShape: truck
+    trailer_bus:
+      vClass: trailer
+      width: '2.5'
+      maxSpeed: '22'
+      accel: '1.0'
+      decel: '3.0'
+      sigma: '0.5'
+      guiShape: truck/trailer
+  departLane: free
+  departPos: base
+  preserve_3849_uncertainty:
+    base: split D1/D2 proportional to conditional shares
+    sensitivity: od-matrix.csv
+  arrival:
+    method: empirical_origin_normalized_gap_renewal
+    file: arrival-gap-pool.csv.gz
+    sha256: 76f29f55a2fd0df7c2aebe146d6456b672c26baadb7f816446d9a07e32366e62
+    weight: count
+    exact_count_over_s: 2000
+    fit_statistic: inter-event seconds * observed rate in vehicles/s within each source
+      30-minute window
+    algorithm:
+    - for each origin draw N+1 normalized gaps using count weights with replacement
+    - form cumulative sums of first N divided by the sum of all N+1 and multiply by
+      demand interval; redraw all-zero sum
+    - round to nearest 0.1 s tick, clip to [0,T-0.1], retain ties and use stable order
+    - shuffle integer OD label quotas separately and pair with joint empirical vehicle
+      samples
+    stationary_rate_note: single finite fixed-count stream through warm-up and main
+      interval; start boundary affects first gap
+    stream_seed_derivation: first 64 bits SHA-256 of UTF-8 schema_version/traffic_seed/origin/component;
+      use PCG64; components arrivals, OD, vehicle
+    same_demand_for_algorithms: true
+  runtime:
+    version: official libsumo 1.18.0
+    road_limit_kmh: 120
+    step_s: 0.1
+    path_base: repository_root
+    network:
+      path: sumo_new/j107_j2/Antwerp.j107-j2.net.xml
+      sha256: e99a57a88583f75977e27a2a7b75c16d2953421efdc6547c4f9708ceb0727579
+    detectors:
+      path: sumo_new/j2_statistical_v1/easy/detectors.add.xml
+      sha256: 0fa7135b9580304ba024b38170df653dd02adf5fec6989587847c57207d74f0e
+    audited_processing_source:
+      path: sumo_new/j2_statistical_v1/easy/Antwerp_J2_easy-s44.sumocfg
+      sha256: 791e291e84a382a95e3c0884529753f7170af59728fe7f337e5f3ad106f9a76b
+    effective_vehicle_parameter_report:
+      path: sumo_new/j2_statistical_v1/effective-vehicle-types.csv
+      sha256: 61f1c345584af83694801565fb668bb7cfa64effc8531825aa55367a742ddfca
+    processing:
+      lateral-resolution: '0.8'
+      collision.check-junctions: 'true'
+      collision.action: remove
+      time-to-teleport: '-1'
+      time-to-teleport.highways: '-1'
+      time-to-teleport.disconnected: '-1'
+      time-to-teleport.bidi: '-1'
+      time-to-teleport.ride: '-1'
+      max-depart-delay: '-1'
+      sloppy-insert: 'false'
+  time_s:
+    demand_stop: 2400
+    acceptance_clearance: 1200
+  seeds:
+    first:
+    - 42
+    conditional_followups:
+    - 43
+    - 44
+    separate_demand_and_sumo_streams: true
+  note: No Ego; exact origin and OD quotas over warmup+main, not per minute or analysis
+    window.
+scenarios:
+  Easy:
+    demand_rate_veh_h: 3400
+    demand_interval_vehicles: 2267
+    rounded_effective_rate_veh_h: 3400.5
+    origin_integer_quotas:
+      O1: 1219
+      O2: 742
+      O3: 306
+    od_integer_quotas:
+      O1:
+        D1: 559
+        D2: 579
+        D3: 81
+      O2:
+        D1: 226
+        D2: 421
+        D3: 95
+      O3:
+        D1: 49
+        D2: 182
+        D3: 75
+    warmup_s: 100
+    warmup_steps: 1000
+  Medium:
+    demand_rate_veh_h: 5700
+    demand_interval_vehicles: 3800
+    rounded_effective_rate_veh_h: 5700.0
+    origin_integer_quotas:
+      O1: 2044
+      O2: 1243
+      O3: 513
+    od_integer_quotas:
+      O1:
+        D1: 936
+        D2: 972
+        D3: 136
+      O2:
+        D1: 379
+        D2: 706
+        D3: 158
+      O3:
+        D1: 83
+        D2: 305
+        D3: 125
+    warmup_s: 100
+    warmup_steps: 1000
+  Hard:
+    demand_rate_veh_h: 6500
+    demand_interval_vehicles: 4333
+    rounded_effective_rate_veh_h: 6499.5
+    origin_integer_quotas:
+      O1: 2330
+      O2: 1418
+      O3: 585
+    od_integer_quotas:
+      O1:
+        D1: 1068
+        D2: 1107
+        D3: 155
+      O2:
+        D1: 432
+        D2: 805
+        D3: 181
+      O3:
+        D1: 94
+        D2: 348
+        D3: 143
+    warmup_s: 200
+    warmup_steps: 2000
+validated_background_seeds:
+  exploratory:
+  - 42
+  independent:
+  - 43
+  - 44
+acceptance:
+  archive: b9006c
+  version: 1
+  protocol: validation_protocol.md

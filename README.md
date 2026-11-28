@@ -1,8 +1,10 @@
-# DAROM-TPR · 双 Ego CTDE-MASAC
+# DAROM-TPR · O3→D3 实验环境
 
-本分支 `exp/o3-d3-homogeneous-masac-v1` 在 Antwerp SUMO 路网上研究双车驶离任务。两辆 Ego 分别从 O3 出发，使用各自的延迟感知 Actor 驶向 D3。训练时由集中式 Critic 估计联合状态下的动作价值，评估时由冻结的 Actor 各自决策。联合到达指两车在同一回合都到达目标。
+J2 Statistical V1 是当前 O3→D3 研究环境。冻结背景已通过多种子验收，单 Ego 的完整基准见档案 `592ccc`。 [环境规范](docs/sumo_environment_specification.md)
 
-## 环境与快速验证
+现有 MASAC 命令复现 `exp/o3-d3-homogeneous-masac-v1` 的原 Antwerp 双 Ego 基线。两辆 Ego 分别从 O3 出发，使用各自的延迟感知 Actor 驶向 D3。训练时由集中式 Critic 估计联合状态下的动作价值，评估时由冻结的 Actor 各自决策。联合到达指两车在同一回合都到达目标。
+
+## 旧双 Ego 基线的环境与快速验证
 
 从仓库根目录运行。需要 Python、PyTorch、Gymnasium、TraCI 和 SUMO。安装 SUMO 后，确认 `sumolib.checkBinary("sumo")` 能找到预期版本。图形评估另需 `sumo-gui`。
 
@@ -60,7 +62,23 @@ python -m src.envs.empirical_demand
 
 使用已审计的原始输入重建汇总时，传入 `--extract-audit <审计目录> --inputs <新文件> --output <新目录>`。源论文、压缩包和审计文件保留原路径。
 
-## 实测逐车背景交通
+## 历史实测逐车背景交通
+
+早期研究曾筛选面向 O3→D3 的三个实测背景场景。各场景须稳定运行、正常清空，并在局部密度、车头时距或换道交互上形成可区分的梯度。完整小时交通流校准与 C1–C7 驾驶参数校准计划暂停，按 0.3、0.6 和 1.0 缩放同一需求的方案已停止使用。保留 J2 路网、44 个 E1、官方 libsumo 1.18.0、0.1 s 步长、120 km/h 道路限速、0.8 m 子车道分辨率和现有驾驶行为与安全检查。
+
+| 场景 | Antwerp 实测日期 | 真实预热 | 主窗 | 逐车到达总数 |
+|---|---|---|---|---:|
+| Easy | 2022-09-16 | 21:20–21:30 | 21:30–22:00 | 2,439 |
+| Medium | 2022-09-05 | 18:20–18:30 | 18:30–19:00 | 4,612 |
+| 原 Hard（退出候选） | 2022-09-16 | 07:20–07:30 | 07:30–08:00 | 5,625 |
+
+背景验证档案 `738797` 采用 0–600 s 真实预热、600–2,400 s 主窗和 2,400–3,600 s 清空，先用 seed 42 筛查，形成三档后用 seed 42、43、44 复核。插入使用 `departLane="free"` 和清洗后的实测车速，Teleport 保持禁用。逐车清单保留实测入口车道、出口匹配来源及 3849 未决标记。历史档案 `a6c80f` 的三场运行止于 2,400 s，可用于流量和速度对照。
+
+该轮七个 seed 42 时段中，只有当时的 Easy 同时通过清空、异常和主窗真实性门槛。五个时段可以正常清空，实测入口流量为 3,480、5,684、6,668、7,136、7,706 辆/h。四个 Hard 备选均未通过完整验收，三档场景仍未冻结。
+
+### 历史参考场景
+
+下述逐车文件及需求比例用于早期场景复现。档案 `52f573` 保留了后续基于独立真实时段的三档对照。
 
 `sumo_new/empirical_observed_v1/` 提供三套独立的无 Ego 场景，基于 2022-09-19 P1（11:30–12:30）恢复的九个 OD。Easy、Medium、Hard 的计划出发量分别为 2,346、4,692、7,820 辆。使用本目录中的 `Antwerp_observed_<easy|medium|hard>.sumocfg`，运行目标为 SUMO 1.18.0，步长 0.1 s。旧的 `empirical_v1`、双 Ego 场景和路网继续独立保留。
 
@@ -107,11 +125,11 @@ python -m src.envs.sumo_detectors \
 
 SUMO 1.18.0 上已用同一实测 Easy 路线并行验证两个 600 s 运行。每次均由 TraCI 核对 44 个 ID、车道、位置，并验证各 E1 分别输出两个完整的 300 s 区间。通过量是按各个检测器累计的车辆通过事件。
 
-### J107 候选路网 J2
+### J107 修正路网 J2
 
-[J2 路网](sumo_new/j107_j2/Antwerp.j107-j2.net.xml)用于背景交通对照。J2 用五车道普通过渡段和六车道普通道路段代替 J107 的长内部连接，保留各直行路径 125.36 m 的里程、D1/D2 可达性和现有 E1。实验保留 `lateral-resolution=0.8`。现有 SUMO 配置仍加载原网。
+[J2 路网](sumo_new/j107_j2/Antwerp.j107-j2.net.xml)是统计背景 V1 的正式路网。J2 用五车道普通过渡段和六车道普通道路段代替 J107 的长内部连接，保留各直行路径 125.36 m 的里程、D1/D2 可达性和现有 E1。实验保留 `lateral-resolution=0.8`。旧双 Ego 和原网实测场景继续加载原网。
 
-版本化的[生成配置](sumo_new/j107_j2/fragment.netccfg)引用同目录的节点、道路和连接定义。可用 SUMO 1.18.0 的 `netconvert` 生成局部连接，再由脚本合成完整候选路网并校验 SHA-256。
+版本化的[生成配置](sumo_new/j107_j2/fragment.netccfg)引用同目录的节点、道路和连接定义。可用 SUMO 1.18.0 的 `netconvert` 生成局部连接，再由脚本合成完整 J2 路网并校验 SHA-256。
 
 ```bash
 mkdir -p tmp/ai/j107-build
@@ -120,7 +138,23 @@ python -B -m src.envs.build_antwerp_j107 \
   --output tmp/ai/j107-build/Antwerp.j107-j2.net.xml
 ```
 
-## 场景与控制
+## 统计背景需求生成
+
+`src.envs.statistical_background` 使用冻结配置、入口间隔采样池和车辆联合采样池，生成无 Ego 的合成背景交通。YAML 引用的网络、E1 检测器和安全配置均按 SHA-256 核验。使用新的输出目录运行下例。
+
+```bash
+python -m src.envs.statistical_background \
+  --config sumo_new/j2_statistical_v1/statistical-scenarios.yaml --output tmp/ai/j2-background-s42 \
+  --demand-seed 42 --sumo-seed 42 --demand-end-s 2400 --drain-end-s 3600
+```
+
+默认生成 Easy、Medium、Hard，`--scenario` 可指定单档。需求 seed 控制时间、OD 标签置换及车型、车长、入网速度的联合采样，SUMO seed 写入仿真配置。输出包括路线、配置、逐车合成来源表和文件指纹。不同算法可复用同一份路线来控制背景需求差异。
+
+### J2 统计背景 V1
+
+J2 背景需求按 Antwerp 实测统计随机生成。已冻结 Easy 3400 辆/h W100、Medium 5700 辆/h W100、Hard 6500 辆/h W200。独立 seed43、44 均通过 b9006c 的背景运行协议。逐检测器与短窗波动继续报告，历史协议及原判保留。 [SUMO 背景环境来源与配置](docs/sumo_environment_specification.md) · [冻结配置](sumo_new/j2_statistical_v1/statistical-scenarios.yaml)
+
+## 旧双 Ego 基线的场景与控制
 
 | 场景 | Ego 配置出发速度 | 背景车入网速度配置 |
 | --- | ---: | --- |

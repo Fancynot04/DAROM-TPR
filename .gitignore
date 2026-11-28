@@ -14,6 +14,9 @@
 !/models/
 !/tests/
 !/research/
+!/docs/
+/docs/*
+!/docs/sumo_environment_specification.md
 
 # Only the two distributed pretrained models are allowed under models/.
 /models/*
