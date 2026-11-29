@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 import torch
 
+from src.envs.j2_common import add_j2_rollout_arguments, run_j2_rollout
 from src.envs.multi_ego_env import MultiEgoEnv
 from src.envs.control import LaneChangeRequest, add_lane_change_request_arguments, resolve_lane_change_request
 from src.envs.sumo_world import DUAL_EGO_ROUTES, STEP_LENGTH_S, SUMO_DIR, checkpoint_scenario
@@ -40,6 +41,8 @@ from sumolib import checkBinary
 
 @torch.inference_mode()
 def evaluate(args):
+    if run_j2_rollout(args):
+        return
     if args.episodes <= 0 or args.max_steps <= 0:
         raise ValueError("episodes and max_steps must be positive")
     checkpoint = torch.load(
@@ -574,7 +577,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
 
     parser.add_argument(
-        "--checkpoint", required=True
+        "--checkpoint"
     )
     parser.add_argument(
         "--episodes", type=int, default=5
@@ -644,7 +647,10 @@ if __name__ == "__main__":
     parser.add_argument("--sumo-lanechange-output", action="store_true",
                         help="Save native SUMO lane-change XML for each seed next to the report")
     add_lane_change_request_arguments(parser)
+    add_j2_rollout_arguments(parser)
     args = parser.parse_args()
+    if args.checkpoint is None and args.j2_config is None:
+        parser.error("--checkpoint is required for checkpoint evaluation")
 
     if args.max_steps <= 0:
         parser.error("--max-steps must be positive")

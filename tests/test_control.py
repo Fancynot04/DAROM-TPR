@@ -134,8 +134,11 @@ def test_gate_leaves_ongoing_same_direction_change_in_place():
     vehicle.changeLane.assert_called_once_with("ego", 1, 4.0)
 
 
-@pytest.mark.parametrize("road,legacy_duration", [("E75", 0.0), ("E76", 4.0), ("E77", 4.0)])
-@pytest.mark.parametrize("uniform_duration", [None, 0.0, 0.1, 0.5, 1.0, 4.0])
+@pytest.mark.parametrize(
+    "road,legacy_duration",
+    [("E75", 0.0), ("E76", 4.0), ("E77", 4.0), ("E78", 0.0), ("E82", 0.0)],
+)
+@pytest.mark.parametrize("uniform_duration", [None, 0.0, 0.1, 0.5, 1.0, 2.0, 4.0])
 def test_lane_request_duration_and_repeated_direction(road, legacy_duration, uniform_duration):
     conn = Mock()
     vehicle = conn.vehicle

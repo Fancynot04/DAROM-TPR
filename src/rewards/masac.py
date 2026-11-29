@@ -3,6 +3,8 @@
 from dataclasses import dataclass
 from math import inf, isfinite
 
+from src.envs.lane_change import laterally_settled
+
 from .events import (
     EMERGENCY_BRAKING_EVENT, EMERGENCY_BRAKING_PENALTY, STALLED_EVENT, STALLED_PENALTY, event_reward,
 )
@@ -170,6 +172,7 @@ class MASACRewards:
         self.merged = set()
         self.guidance_paid = set()
         self.pending_changes = {}
+        self.execution_risks = {}
         self.lane_change_events = []
         self.following_risks = {}
         self.samples = {}
@@ -234,7 +237,7 @@ class MASACRewards:
             risk = max(risk, *self._following_risks(gap + min_gap, behind, ahead))
         return risk
 
-    def before_step(self, conn, ego_id, control):
+    def before_step(self, conn, ego_id, control, *, execution=None):
         vehicle = conn.vehicle
         speed = (vehicle.getSpeed(ego_id) if any((
             self.config.efficiency, self.config.following, self.config.rear_following,
@@ -271,7 +274,13 @@ class MASACRewards:
         }
 
         risk = 0.0
-        if self.config.lane_change or control is not None:
+        reward_request = None
+        if execution is not None:
+            reward_request = execution.reward_change
+            if self.config.lane_change and reward_request is not None:
+                risk = self.lane_change_risk(conn, ego_id, reward_request,
+                                             vehicle.getLaneIndex(ego_id), speed)
+        elif self.config.lane_change or control is not None:
             now = conn.simulation.getTime()
             road = vehicle.getRoadID(ego_id)
             lane = vehicle.getLaneIndex(ego_id)
@@ -293,7 +302,7 @@ class MASACRewards:
                 risk = self.lane_change_risk(conn, ego_id, change, lane, speed)
 
         acceleration = vehicle.getAcceleration(ego_id) if self.config.comfort else None
-        self.samples[ego_id] = values, acceleration, risk
+        self.samples[ego_id] = values, acceleration, risk, reward_request
 
     @staticmethod
     def lane_change_risk(conn, ego_id, change, lane, speed, *, require_valid=False):
@@ -357,9 +366,10 @@ class MASACRewards:
         vehicle = conn.vehicle
         if lateral_speed is None:
             lateral_speed = vehicle.getLateralSpeed(ego_id)
-        clearance = (conn.lane.getWidth(vehicle.getLaneID(ego_id)) - vehicle.getWidth(ego_id)) / 2
-        return (abs(lateral_speed) <= 0.05
-                and abs(vehicle.getLateralLanePosition(ego_id)) <= clearance + 1e-3)
+        return laterally_settled(
+            vehicle.getLateralLanePosition(ego_id), lateral_speed,
+            conn.lane.getWidth(vehicle.getLaneID(ego_id)), vehicle.getWidth(ego_id),
+        )
 
     def _settle_lane_change(self, conn, ego_id, on_road, risk, terminal_event):
         change = self.pending_changes.get(ego_id)
@@ -412,11 +422,57 @@ class MASACRewards:
             self.end_change(ego_id, now, end_reason, end_event)
         return penalty
 
-    def after_step(self, conn, ego_id, on_road, needs_merge, terminal_event=None):
-        values, acceleration, risk = self.samples.pop(ego_id)
-        values["lane_change"] = self._settle_lane_change(
-            conn, ego_id, on_road, risk, terminal_event,
-        )
+    def _score_execution_event(self, conn, ego_id, event_id, request, before, risk, on_road):
+        previous = self.execution_risks.get(event_id, 0.0)
+        current = risk if before is not None and before.request_id == request.request_id else 0.0
+        vehicle = conn.vehicle
+        if on_road and request.mapping_valid and vehicle.getRoadID(ego_id) == request.road:
+            current = max(current, self.lane_change_risk(
+                conn, ego_id, request, vehicle.getLaneIndex(ego_id), vehicle.getSpeed(ego_id),
+            ))
+        maximum = max(previous, current)
+        self.execution_risks[event_id] = maximum
+        return -self.config.lane_change_weight * (maximum - previous)
+
+    def _score_execution(self, conn, ego_id, execution, events, before, risk, on_road):
+        penalty = 0.0
+        for event in events:
+            if event.event not in ("started", "completed", "interrupted", "unknown"):
+                continue
+            if event.event != "started" and self.config.lane_change:
+                penalty += self._score_execution_event(
+                    conn, ego_id, event.event_id, event.request, before, risk, on_road,
+                )
+            self._log_execution_event(event)
+
+        request = execution.reward_change
+        if self.config.lane_change and execution.motion_event_id is not None and request is not None:
+            penalty += self._score_execution_event(
+                conn, ego_id, execution.motion_event_id, request, before, risk, on_road,
+            )
+        return penalty
+
+    def _log_execution_event(self, event):
+        maximum = self.execution_risks.pop(event.event_id, 0.0)
+        self.lane_change_events.append(dict(
+            event.as_dict(), max_risk=maximum,
+            cumulative_penalty=-self.config.lane_change_weight * maximum,
+        ))
+
+    def finish_execution(self, events):
+        for event in events:
+            if event.event == "interrupted":
+                self._log_execution_event(event)
+
+    def after_step(self, conn, ego_id, on_road, needs_merge, terminal_event=None, *,
+                   execution=None, execution_events=()):
+        values, acceleration, risk, request = self.samples.pop(ego_id)
+        if execution is None:
+            values["lane_change"] = self._settle_lane_change(conn, ego_id, on_road, risk, terminal_event)
+        else:
+            values["lane_change"] = self._score_execution(
+                conn, ego_id, execution, execution_events, request, risk, on_road,
+            )
         if not on_road:
             return values
 

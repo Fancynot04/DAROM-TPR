@@ -241,6 +241,45 @@ af3a8d 在 4090-2 使用冻结 seed44 背景，经临时 libsumo 适配器调用
 
 `592ccc` 使用十组配对种子运行了三个基准，共 90 个回合。按 Easy、Medium、Hard 的顺序，Native 的成功数为 10/10、10/10、10/10，Zero Action 为 9/10、10/10、10/10，Random Action 为 1/10、1/10、1/10。Zero Action 成功回合均无主动换道，因 O3 至 D3 存在连续的 0 号车道。基准通过独立适配器加载 J2。仓库现有 MASAC 命令仍用于原 Antwerp 双 Ego 基线。
 
+### 独立纵横向执行协议
+
+构造 `EmpiricalSingleEgoEnv(lateral_decision_interval_steps=5)` 可启用纵向 0.1 s、横向 0.5 s 的执行协议。显式传 `1` 时，每个活动步都有横向决策机会，同时使用同样的状态跟踪和去重规则。省略参数或传 `None` 时沿用原生产行为。横向阶段为 `active_steps % interval`，首个有效控制步为 0。非决策步或零横向意图仅提交该步的纵向指令。TraCI legacy 有效期仍为 E76/E77 的 4.0 s 和 E75/E78/E82 的 0.0 s。
+
+A/B 配对实验的 D0 配置复用 `LaneChangeRequest("uniform", 0.0)`，对 E75、E76、E77、E78、E82 统一传入 0.0 s。D4 对照用 `LaneChangeRequest()` 复现分路段有效期。两组均显式设 `lateral_decision_interval_steps=5`。
+
+```python
+from src.envs.control import LaneChangeRequest
+from src.envs.multi_ego_env import EmpiricalSingleEgoEnv
+
+env = EmpiricalSingleEgoEnv(
+    lateral_decision_interval_steps=5,
+    lane_change_request=LaneChangeRequest("uniform", 0.0),
+)
+```
+
+D0 的请求包含提交 tick。后续时钟读数可以显示名义过期，同时保留正在执行的物理事件及其目标。旧实验和未显式指定有效期的调用继续使用 legacy。 配对验证 `b3681d` 的 E76 三个历史成功样本在 D0 下均启动横移，但未确认完成。近 D3 的五个历史成功样本中，D0 完成四个回 0。公共配置仍推荐 D4；D0 留作显式实验配置。
+
+`env.control_state(ego_id)` 提供不可变快照。它描述下一次控制步，给出活动步、周期阶段、横向位置和速度、最新请求及名义有效性、剩余名义时间、物理阶段和最近请求/事件 ID。激活前返回 `None`，终止后清除活动请求与运动样本，保留 ID 供终止记录关联。每步 `info` 中的 `lateral_control_intent` 和 `lateral_control_events` 描述刚执行的控制步。Actor/Critic 观测向量保持原接口。
+
+执行器持有请求和物理运动两套状态，B0 环境也采集事件。活动同向意图去重，反向候选仍经道路、目标索引和既有可选门控检查。仅在观测到横移时记录物理开始，进入目标车道且连续三步达到车身入道与低横速条件时完成。时间线到期和稳定入道分别结算。切边后旧目标的道路映射标记为未知，待进入普通道路、连续稳定且旧时间线已过期后恢复。API 调用成功和名义截止时间来自执行器记录，实际运动从 SUMO 采样，模拟器内部剩余横移距离和未观察到的执行阶段保留不确定性。
+
+#### A/B 公共运行入口
+
+`train_masac.py` 和 `evaluate_masac.py` 均支持同一组显式 J2 参数，用于无优化器的短程 rollout。示例命令如下，SUMO 输入使用已冻结的 Easy seed 44：
+
+```bash
+python -B evaluate_masac.py \
+  --j2-config sumo_new/j2_statistical_v1/easy/Antwerp_J2_easy-s44.sumocfg \
+  --j2-sumo-binary /path/to/sumo-1.18.0 \
+  --j2-work-dir tmp/ai/j2-rollout --j2-rollout-steps 6
+```
+
+脚本动作支持直接构造 `src.envs.j2_common.J2CommonEnv`。历史归档输入使用原 `episode.sumocfg` 和 `--j2-route-sha256`。入口会回读实际的 SUMO 版本、仿真步长、横向分辨率、Ego 路线及速度和换道模式。冻结的 seed 44 配置只在输出目录衍生一份路线文件，插入已验证的 Ego，背景条目按原顺序保留。
+
+公共配置使用统一 4.0 s、每 5 个活动步一次横向意图。调度读取动作前的 `env.control_state("ego")`，动作后的结果使用 `lateral_control_intent`。20×2 历史保留每步的纵向输入和到点时的横向意图，其他步横向记 0。原始输出及候选、提交目标和处置原因另行记录，零占位不发 HOLD。策略输入维度及 SAC replay 动作字段沿用原实现。
+
+普通在途同向重复继续去重。若最新提交的重定向和原物理事件方向冲突，则再次改变意图时按当前主车道重新解析 R1 候选；相同道路上仍有效且目标和方向都相同的请求不重发。重定向过期不说明车辆已恢复原意图。映射未知时仍拒绝新请求并继续更新物理状态。
+
 ## 局限与复现命令
 
 O1 OD 跨负荷估计、3849 出口未决、Car/Van 重叠、O1 分钟级 Fano 低估，以及 O3/D3 历史系统性速度正偏差仍保留。背景验收不含 Ego 或跨平台一致性。实测身份信息留在本地证据中，冻结目录随附可再生成路线的聚合采样池。

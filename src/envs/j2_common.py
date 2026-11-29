@@ -1,0 +1,224 @@
+"""Frozen J2 single-Ego entry point for the shared A/B execution protocol."""
+
+from dataclasses import asdict
+import json
+from math import isclose
+from pathlib import Path
+import re
+import subprocess
+from tempfile import mkdtemp
+from xml.etree import ElementTree as ET
+
+import traci
+
+from src.experiment_tracking import sha256
+from .control import LaneChangeRequest
+from .multi_ego_env import EmpiricalSingleEgoEnv
+from .sumo_world import SUMO_DIR, SumoWorld
+
+
+FROZEN = SUMO_DIR / "j2_statistical_v1"
+FROZEN_NET = SUMO_DIR / "j107_j2" / "Antwerp.j107-j2.net.xml"
+DETECTORS = FROZEN / "easy" / "detectors.add.xml"
+EGO_ROUTE = ("O3", "E75", "E76", "E77", "D3")
+VERSION = "1.18.0"
+WARMUP = {"easy": 100, "medium": 100, "hard": 200}
+
+
+def _option(root, key):
+    node = root.find(key)
+    if node is None or not node.get("value"):
+        raise ValueError(f"Missing J2 setting {key}")
+    return node.get("value")
+
+
+class J2CommonWorld(SumoWorld):
+    """Use the explicit SUMO executable and a frozen J2 route input."""
+
+    def __init__(self, config, binary, work_dir, route_sha256):
+        config, self.binary = Path(config).resolve(), Path(binary).resolve()
+        root = ET.parse(config).getroot()
+        net = (config.parent / _option(root, "input/net-file")).resolve()
+        route = (config.parent / _option(root, "input/route-files")).resolve()
+        seed = int(_option(root, "random_number/seed"))
+        super().__init__(seed=seed, route_file=route)
+
+        hashes = dict(line.split(maxsplit=1)[::-1] for line in (FROZEN / "SHA256SUMS").read_text().splitlines()
+                      if line.strip())
+        def frozen_hash(path):
+            return hashes[str(path.relative_to(SUMO_DIR.parent))]
+
+        if sha256(net) != frozen_hash(FROZEN_NET) or sha256(DETECTORS) != frozen_hash(DETECTORS):
+            raise ValueError("Unexpected J2 network or detector content")
+        expected = ET.parse(FROZEN / "easy" / "Antwerp_J2_easy-s44.sumocfg").getroot()
+        if [node.tag for node in root] != [node.tag for node in expected]:
+            raise ValueError("Unexpected J2 configuration sections")
+        for section in ("input", "random_number"):
+            if sorted(x.tag for x in root.findall(f"{section}/*")) != sorted(
+                x.tag for x in expected.findall(f"{section}/*")
+            ):
+                raise ValueError(f"Unexpected J2 {section} keys")
+        for section in ("time", "processing"):
+            if {x.tag: x.get("value") for x in root.findall(f"{section}/*")} != {
+                x.tag: x.get("value") for x in expected.findall(f"{section}/*")
+            }:
+                raise ValueError(f"Unexpected J2 {section} options")
+
+        stock_tier = next((tier for tier in WARMUP if config ==
+                           FROZEN / tier / f"Antwerp_J2_{tier}-s44.sumocfg"), None)
+        if stock_tier is not None:
+            stock_route = FROZEN / stock_tier / f"Antwerp_J2_{stock_tier}-s44.rou.xml"
+            if sha256(config) != frozen_hash(config) or sha256(route) != frozen_hash(stock_route):
+                raise ValueError("Unexpected frozen seed 44 inputs")
+        elif not route_sha256 or sha256(route) != route_sha256:
+            raise ValueError("Archived J2 configurations require the expected route SHA-256")
+
+        self.net_file = net
+        self.config = config
+        self.input_route = route
+        self.stock_tier = stock_tier
+        self.work_dir = Path(work_dir).resolve()
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        routes = ET.parse(route)
+        ego_entries = [x for x in routes.getroot() if x.get("id") == "ego" and x.tag != "vType"]
+        if stock_tier is None and (len(ego_entries) != 1 or ego_entries[0].tag != "trip"
+                                   or ego_entries[0].get("from") != "O3"
+                                   or ego_entries[0].get("to") != "D3"):
+            raise ValueError("Expected one archived O3→D3 Ego trip")
+        if stock_tier is not None:
+            depart = WARMUP[stock_tier]
+            route_root = routes.getroot()
+            route_root.insert(0, ET.Element("vType", id="ego", vClass="passenger", length="4.2",
+                                            width="1.8", maxSpeed="33.3333333333", accel="5.0",
+                                            decel="5.0", sigma="0", speedFactor="1.0",
+                                            color="yellow", guiShape="passenger/sedan"))
+            insertion = next(i for i, node in enumerate(route_root)
+                             if node.tag == "trip" and float(node.get("depart")) > depart)
+            route_root.insert(insertion, ET.Element("trip", id="ego", type="ego", depart=f"{depart}.0",
+                                                   departLane="0", departSpeed="10", speedFactor="1.0",
+                                                   color="red", **{"from": "O3", "to": "D3"}))
+            folder = Path(mkdtemp(prefix="inputs-", dir=self.work_dir))
+            self.route_file = folder / "ego.rou.xml"
+            routes.write(self.route_file, encoding="utf-8", xml_declaration=True)
+        self.runtime = {
+            "binary": str(self.binary), "binary_sha256": sha256(self.binary),
+            "config": str(config), "config_sha256": sha256(config),
+            "net": str(net), "net_sha256": sha256(net),
+            "input_route": str(route), "input_route_sha256": sha256(route),
+            "route": str(self.route_file), "route_sha256": sha256(self.route_file), "seed": seed,
+        }
+
+    def start(self):
+        version = subprocess.check_output([str(self.binary), "--version"], text=True, timeout=10)
+        banner = version.splitlines()[0]
+        if not re.search(r"\bVersion 1\.18\.0(?:\s|$)", banner):
+            raise ValueError(f"Expected SUMO {VERSION}, got {banner}")
+        folder = Path(mkdtemp(prefix="rollout-", dir=self.work_dir))
+        detector = ET.parse(DETECTORS)
+        for loop in detector.getroot():
+            loop.set("file", str(folder / f"{loop.get('id')}.xml"))
+        additional = folder / "detectors.add.xml"
+        detector.write(additional)
+        self.label = folder.name
+        command = [str(self.binary), "-c", str(self.config), "--net-file", str(self.net_file),
+                   "--route-files", str(self.route_file), "--additional-files", str(additional),
+                   "--no-step-log", "true"]
+        traci.start(command, label=self.label)
+        self.conn = traci.getConnection(self.label)
+        try:
+            simulation = self.conn.simulation
+            live_version = self.conn.getVersion()[1]
+            dt = simulation.getDeltaT()
+            resolution = float(simulation.getOption("lateral-resolution"))
+            if (live_version != f"SUMO {VERSION}" or not isclose(dt, .1) or not isclose(resolution, .8)
+                    or Path(simulation.getOption("net-file")).resolve() != self.net_file
+                    or Path(simulation.getOption("route-files")).resolve() != self.route_file
+                    or len(self.conn.inductionloop.getIDList()) != 44):
+                raise RuntimeError("Active SUMO session does not match the frozen J2 runtime")
+        except Exception:
+            self.close()
+            raise
+        self.runtime.update(version=live_version, step_s=dt, lateral_resolution=resolution,
+                            command=command)
+        return self.conn
+
+
+class J2CommonEnv(EmpiricalSingleEgoEnv):
+    """Shared A/B execution protocol, available independently of any Actor."""
+
+    def __init__(self, config, binary, work_dir, *, route_sha256=None):
+        self.j2_world = J2CommonWorld(config, binary, work_dir, route_sha256)
+        super().__init__(route_file=self.j2_world.route_file, collect_control_trace=True,
+                         lateral_decision_interval_steps=5, decision_intent_history=True,
+                         lane_change_request=LaneChangeRequest("uniform", 4.0))
+
+    def make_world(self, seed):
+        return self.j2_world
+
+    def reset(self, seed=None):
+        if seed is not None and seed != self.j2_world.seed:
+            raise ValueError("Use the seed declared in the J2 configuration")
+        try:
+            result = super().reset(seed=self.j2_world.seed)
+            vehicle = self.world.conn.vehicle
+            effective = (tuple(vehicle.getRoute("ego")), vehicle.getSpeedMode("ego"),
+                         vehicle.getLaneChangeMode("ego"), vehicle.getMaxSpeedLat("ego"))
+            if effective[:3] != (EGO_ROUTE, 32, 0) or not isclose(effective[3], 1.0):
+                raise RuntimeError(f"Unexpected active J2 Ego configuration: {effective}")
+            self.j2_world.runtime.update(
+                ego_route=effective[0], speed_mode=effective[1], lane_change_mode=effective[2],
+                max_speed_lat=effective[3], lateral_interval_steps=self.lateral_decision_interval_steps,
+                lane_change_request=self.lane_change_request.settings(),
+            )
+            return result
+        except Exception:
+            self.close()
+            raise
+
+
+def add_j2_rollout_arguments(parser):
+    for name, help_text in (
+        ("config", "Frozen J2 seed-44 or archived episode SUMO configuration"),
+        ("sumo-binary", "Explicit SUMO 1.18.0 executable"),
+        ("work-dir", "Directory for separated J2 rollout and detector outputs"),
+        ("route-sha256", "Required expected route hash for archived episode inputs"),
+    ):
+        parser.add_argument(f"--j2-{name}", type=Path if name != "route-sha256" else str, help=help_text)
+    parser.add_argument("--j2-rollout-steps", type=int, help="Short scripted rollout without an optimizer")
+
+
+def run_j2_rollout(args):
+    """Handle the optional scripted rollout before either MASAC entry initializes."""
+    config, binary, work_dir, steps, digest = (
+        getattr(args, name, None) for name in
+        ("j2_config", "j2_sumo_binary", "j2_work_dir", "j2_rollout_steps", "j2_route_sha256")
+    )
+    if all(value is None for value in (config, binary, work_dir, steps, digest)):
+        return False
+    if (not all((config, binary, work_dir)) or steps is None or not 1 <= steps <= 2500
+            or getattr(args, "decision_interval_steps", None) not in (None, 1)):
+        raise ValueError("J2 rollout requires config, SUMO executable, work directory, 1–2500 steps and per-step longitudinal decisions")
+    if (getattr(args, "lane_change_request_mode", None) not in (None, "uniform")
+            or getattr(args, "lane_change_request_duration", None) not in (None, 4.0)
+            or getattr(args, "lane_change_gate", "off") != "off"
+            or getattr(args, "checkpoint", None) is not None or getattr(args, "scenario", None) is not None
+            or getattr(args, "gui", False)):
+        raise ValueError("J2 scripted rollout uses the fixed common protocol and accepts no legacy scenario or checkpoint")
+    env = J2CommonEnv(config, binary, work_dir, route_sha256=digest)
+    opportunities = 0
+    try:
+        env.reset()
+        for _ in range(steps):
+            state = env.control_state("ego")
+            _, _, done, _, info = env.step({"ego": (0.0, 0.0)})
+            intent = info["ego"]["lateral_control_intent"]
+            if intent is not None:
+                opportunities += int(state.lateral_decision_due)
+            if done["ego"]:
+                break
+        print(json.dumps({"runtime": env.j2_world.runtime, "active_steps": env.active_steps["ego"],
+                          "lateral_opportunities": opportunities,
+                          "state": asdict(env.control_state("ego"))}, ensure_ascii=False))
+    finally:
+        env.close()
+    return True

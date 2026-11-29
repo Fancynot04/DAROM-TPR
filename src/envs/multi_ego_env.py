@@ -1,6 +1,7 @@
 
 """多 Ego 环境：统一 SUMO 时钟，独立 Ego 状态。"""
 
+from dataclasses import asdict
 from xml.etree import ElementTree
 
 import numpy as np
@@ -9,6 +10,7 @@ from .sumo_world import DUAL_EGO_ROUTES, EMPIRICAL_ROUTES, SumoWorld
 from .ego import Ego
 from .control import DEFAULT_SPEED_MODE, EgoController, LaneChangeRequest
 from .lane_change_gate import LaneChangeGate
+from .lane_change_execution import validate_lateral_interval
 from .observation import RouteGoal, build_observation, leader_observation, remaining_goal_distance
 from .stalled import StalledDetector
 
@@ -57,6 +59,8 @@ class MultiEgoEnv:
         route_preparation_settings=None,
         lane_change_gate_egos=(),
         lane_change_request=LaneChangeRequest(),
+        lateral_decision_interval_steps=None,
+        decision_intent_history=False,
     ):
         if scenario not in self.ROUTES:
             raise ValueError(f"Unknown {type(self).__name__} scenario: {scenario}")
@@ -81,6 +85,11 @@ class MultiEgoEnv:
         self.scenario = scenario
         self.speed_mode = speed_mode
         self.lane_change_request = lane_change_request
+        validate_lateral_interval(lateral_decision_interval_steps)
+        self.lateral_decision_interval_steps = lateral_decision_interval_steps
+        if decision_intent_history and lateral_decision_interval_steps is None:
+            raise ValueError("Decision intent history requires the asynchronous executor")
+        self.decision_intent_history = decision_intent_history
         self.lane_change_gate_egos = frozenset(lane_change_gate_egos)
         if not self.lane_change_gate_egos.issubset(self.AGENTS):
             raise ValueError("Lane-change gate Ego IDs must be in MultiEgoEnv.AGENTS")
@@ -157,6 +166,7 @@ class MultiEgoEnv:
                     ego_id,
                     speed_mode=self.speed_mode,
                     lane_change_request=self.lane_change_request,
+                    lateral_decision_interval_steps=self.lateral_decision_interval_steps,
                     lane_change_gate=self.lane_change_gate if ego_id in self.lane_change_gate_egos else None,
                 )
 
@@ -202,7 +212,11 @@ class MultiEgoEnv:
 
         controller = self.controllers.get(ego_id)
         if controller is not None:
-            controller.exit_change.reset()
+            execution = controller.execution
+            cursor = execution.event_count if execution is not None else 0
+            controller.finish(event)
+            if execution is not None and self.reward_tracker is not None:
+                self.reward_tracker.finish_execution(execution.events_since(cursor))
 
         # Ego 到达终点时通常已由 SUMO 移除。
         # Missed / Timeout 时，主动移除已结束的 Ego。
@@ -215,6 +229,16 @@ class MultiEgoEnv:
                 else self.reward_tracker.terminal(event))
 
     
+    def control_state(self, ego_id):
+        """Return the opt-in controller's immutable snapshot for the next tick."""
+        controller = self.controllers.get(ego_id)
+        return controller.control_state(self.active_steps[ego_id]) if controller is not None else None
+
+    def _reward_change(self, ego_id):
+        execution = self.controllers[ego_id].execution
+        return (execution.reward_change if execution is not None
+                else self.reward_tracker.pending_changes.get(ego_id))
+
     def target_exit_features(self, ego_id):
         # D1 uses [0, 0], D2 uses [1, 0], D3 uses [0, 1].
         target = self.target_exits[ego_id]
@@ -289,6 +313,9 @@ class MultiEgoEnv:
 
                 "simulation_time": conn.simulation.getTime(),
             }
+            if self.lateral_decision_interval_steps is not None:
+                control = self.control_state(ego_id)
+                infos[ego_id]["lateral_control_state"] = asdict(control) if control is not None else None
 
         self.observations = observations
 
@@ -539,6 +566,10 @@ class MultiEgoEnv:
         components = {ego_id: tracker.empty() for ego_id in self.AGENTS} if tracker is not None else {}
         pre_terminated = set()
         change_event_start = len(tracker.lane_change_events) if tracker is not None else 0
+        execution_cursors = {ego_id: controller.execution.event_count
+                             for ego_id, controller in self.controllers.items()
+                             if controller.execution is not None}
+        control_intents = {}
 
         metric_pre = {}
         if self.collect_metrics:
@@ -601,7 +632,7 @@ class MultiEgoEnv:
                     position = (self._route_lane_position(ego_id) if self.legacy_route_semantics
                                 else route_positions_before[ego_id])
                     sample = self.route_preparation.before_step(
-                        conn, ego_id, position, tracker.pending_changes.get(ego_id),
+                        conn, ego_id, position, self._reward_change(ego_id),
                     )
                 if sample is not None:
                     preparation_samples[ego_id] = sample
@@ -656,14 +687,26 @@ class MultiEgoEnv:
                         "speed_mps": metric_pre[ego_id]["speed"],
                         "requested_acceleration_mps2": float(actions[ego_id][0]),
                     }
+                controller = self.controllers[ego_id]
+                execution = controller.execution
                 active_change = None
-                if tracker is not None:
-                    change = tracker.pending_changes.get(ego_id)
+                if tracker is not None and execution is None:
+                    change = self._reward_change(ego_id)
                     if change is not None and change.last_motion is not None:
                         active_change = (change.target_lane, change.direction)
-                control = self.controllers[ego_id].apply_action(
-                    actions[ego_id], active_lane_change=active_change,
+                control = controller.apply_action(
+                    actions[ego_id], active_lane_change=active_change, active_step=self.active_steps[ego_id],
                 )
+                if execution is not None:
+                    control_intents[ego_id] = dict(
+                        active_step=self.active_steps[ego_id], time=sim.getTime(),
+                        lateral_decision_due=control.lateral_decision_due, actor_direction=control.lane_direction,
+                        disposition=control.lateral_disposition, redirect_intent=control.redirect_intent,
+                        request_id=control.request_id, overwritten_request_id=control.overwritten_request_id,
+                        candidate_lane=control.candidate_lane,
+                        submitted_target_lane=control.target_lane,
+                        raw_action=[float(value) for value in actions[ego_id]],
+                    )
                 if control.lane_change_gate is not None:
                     gate_decisions[ego_id] = control.lane_change_gate
 
@@ -680,9 +723,9 @@ class MultiEgoEnv:
                         control_traces[ego_id]["lane_change_gate"] = gate_decisions[ego_id]
 
                 if tracker is not None:
-                    tracker.before_step(conn, ego_id, control)
+                    tracker.before_step(conn, ego_id, control, execution=execution)
                 if continuous_preparation and ego_id in preparation_samples:
-                    change = self.route_preparation.bonus_change(ego_id, tracker.pending_changes.get(ego_id))
+                    change = self.route_preparation.bonus_change(ego_id, self._reward_change(ego_id))
                     target_risk = self.route_preparation.target_risk(
                         conn, ego_id, preparation_samples[ego_id].motion, change, tracker,
                     )
@@ -696,10 +739,10 @@ class MultiEgoEnv:
                         else 0
                     )
 
-                self.action_history.record(
-                    ego_id,
-                    actions[ego_id],
-                )
+                history_action = actions[ego_id]
+                if self.decision_intent_history and not control.lateral_decision_due:
+                    history_action = (history_action[0], 0.0)
+                self.action_history.record(ego_id, history_action)
 
         # 3. 统一推进 SUMO，一次且仅一次
         try:
@@ -729,6 +772,11 @@ class MultiEgoEnv:
         if exit_lane_egos or ((continuous_preparation or linear_preparation) and preparation_samples):
             step_teleports.update(sim.getStartingTeleportIDList())
             step_teleports.update(sim.getEndingTeleportIDList())
+        for ego_id in acting_ids & execution_cursors.keys():
+            reason = ("Collision" if ego_id in collisions else "Arrived" if ego_id in arrivals else
+                      EMERGENCY_BRAKING_EVENT if ego_id in emergency_stops else None)
+            self.controllers[ego_id].observe_after_step(reason)
+
         if tracker is not None:
             for ego_id in acting_ids:
                 change_events_before = len(tracker.lane_change_events)
@@ -737,9 +785,12 @@ class MultiEgoEnv:
                     terminal_event = "Collision"
                 elif ego_id in arrivals:
                     terminal_event = "Arrived"
+                execution = self.controllers[ego_id].execution
+                execution_events = (execution.events_since(execution_cursors[ego_id])
+                                    if execution is not None else ())
                 components[ego_id] = tracker.after_step(
-                    conn, ego_id, ego_id in present,
-                    self.needs_merge[ego_id], terminal_event=terminal_event,
+                    conn, ego_id, ego_id in present, self.needs_merge[ego_id],
+                    terminal_event=terminal_event, execution=execution, execution_events=execution_events,
                 )
                 if (ego_id in exit_lane_egos and ego_id in present and ego_id not in step_teleports
                         and conn.vehicle.getRoadID(ego_id) == "E77"
@@ -805,7 +856,7 @@ class MultiEgoEnv:
         # 5. 更新每辆车的状态
         self._sync_agents()
 
-        for ego_id in acting_ids:
+        for ego_id in acting_ids - execution_cursors.keys():
             self.controllers[ego_id].observe_after_step()
 
         # 6. 分别结算终止事件
@@ -959,6 +1010,18 @@ class MultiEgoEnv:
                     control_traces[ego_id].update(tracker.following_risks[ego_id])
                     if preparation_info is not None:
                         control_traces[ego_id]["route_preparation"] = preparation_info
+            if self.lateral_decision_interval_steps is not None:
+                controller = self.controllers.get(ego_id)
+                events = [event.as_dict() for event in
+                          controller.execution.events_since(execution_cursors.get(ego_id, 0))] if controller else []
+                infos[ego_id]["lateral_control_intent"] = control_intents.get(ego_id)
+                infos[ego_id]["lateral_control_events"] = events
+                if tracker is None:
+                    infos[ego_id]["lane_change_events"] = [
+                        event for event in events
+                        if event["event"] in ("started", "completed", "interrupted", "unknown")
+                    ]
+
             infos[ego_id]["usp_reward"] = applied_usp[ego_id]
 
             infos[ego_id]["usp_triggered"] = (

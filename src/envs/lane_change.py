@@ -4,6 +4,11 @@
 from dataclasses import dataclass
 
 
+def laterally_settled(position, speed, lane_width, vehicle_width):
+    clearance = (lane_width - vehicle_width) / 2.0
+    return abs(speed) <= 0.05 and abs(position) <= clearance + 0.001
+
+
 @dataclass
 class LaneChangeState:
     target_lane: int
@@ -67,17 +72,10 @@ class ExitLaneChangeTracker:
         if lane_index == 0:
             lane_id = vehicle.getLaneID(ego_id)
 
-            clearance = (
-                conn.lane.getWidth(lane_id)
-                - vehicle.getWidth(ego_id)
-            ) / 2.0
-
-            settled = (
-                clearance >= 0
-                and abs(
-                    vehicle.getLateralLanePosition(ego_id)
-                ) <= clearance + 0.001
-                and abs(lateral_speed) <= 0.05
+            width = conn.lane.getWidth(lane_id)
+            vehicle_width = vehicle.getWidth(ego_id)
+            settled = width >= vehicle_width and laterally_settled(
+                vehicle.getLateralLanePosition(ego_id), lateral_speed, width, vehicle_width,
             )
 
         state.stable_steps = (

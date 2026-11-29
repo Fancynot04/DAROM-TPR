@@ -17,6 +17,7 @@ import time
 import numpy as np
 import torch
 
+from src.envs.j2_common import add_j2_rollout_arguments, run_j2_rollout
 from src.envs.multi_ego_env import MultiEgoEnv
 from src.envs.sumo_world import DUAL_EGO_ROUTES, checkpoint_scenario
 from src.envs import control, stalled
@@ -487,6 +488,8 @@ def resolve_training_device(requested):
 
 
 def main(args):
+    if run_j2_rollout(args):
+        return
     requested = getattr(args, "device", "auto")
     device = resolve_training_device(requested)
     previous_threads = torch.get_num_threads()
@@ -1182,6 +1185,7 @@ def build_parser():
     parser.add_argument("--tau", type=float, default=0.005)
     parser.add_argument("--tensorboard", action=argparse.BooleanOptionalAction, default=True)
     control.add_lane_change_request_arguments(parser)
+    add_j2_rollout_arguments(parser)
     return parser
 
 

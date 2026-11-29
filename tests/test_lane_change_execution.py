@@ -1,0 +1,265 @@
+"""The opt-in executor can track motion without a reward tracker."""
+
+from dataclasses import FrozenInstanceError
+from unittest.mock import Mock
+
+import pytest
+
+from src.envs.control import EgoController
+from src.envs.multi_ego_env import EmpiricalSingleEgoEnv
+
+
+class Rig:
+    def __init__(self, road="E76", lane=1, interval=5, gate=None):
+        self.conn = Mock()
+        self.vehicle = self.conn.vehicle
+        self.vehicle.getIDList.return_value = ["ego"]
+        self.vehicle.getSpeed.return_value = 10.
+        self.vehicle.getWidth.return_value = 1.8
+        self.conn.lane.getWidth.return_value = 3.2
+        self.conn.edge.getLaneNumber.return_value = 4
+        self.conn.simulation.getDeltaT.return_value = .1
+        self.next_step = 0
+        self.set_sample(0, road, lane, 0., 0.)
+        self.control = EgoController(self.conn, "ego", lane_change_gate=gate,
+                                     lateral_decision_interval_steps=interval)
+        self.control.configure()
+
+    def set_sample(self, time, road, lane, position, speed):
+        self.conn.simulation.getTime.return_value = time
+        self.vehicle.getRoadID.return_value = road
+        self.vehicle.getLaneIndex.return_value = lane
+        self.vehicle.getLaneID.return_value = f"{road}_{lane}"
+        self.vehicle.getLateralLanePosition.return_value = position
+        self.vehicle.getLateralSpeed.return_value = speed
+
+    def apply(self, direction, acceleration=0.):
+        return self.control.apply_action([acceleration, 5 * direction], active_step=self.next_step)
+
+    def advance(self, road, lane, position=0., speed=0.):
+        self.next_step += 1
+        self.set_sample(self.next_step / 10, road, lane, position, speed)
+        self.control.observe_after_step()
+
+    def state(self):
+        return self.control.control_state(self.next_step)
+
+    def events(self, event):
+        return [x for x in self.control.execution.events_since(0) if x.event == event]
+
+
+@pytest.mark.parametrize("interval,expected", [(1, list(range(11))), (5, [0, 5, 10])])
+def test_schedule_masks_only_lateral_and_keeps_step_acceleration(interval, expected):
+    rig = Rig(interval=interval)
+    due = []
+    for i in range(11):
+        result = rig.apply(1, acceleration=i / 5)
+        if result.lateral_decision_due:
+            due.append(i)
+        else:
+            assert result.lateral_disposition == "off_cycle" and result.request_id is None
+        rig.advance("E76", 1)
+    assert due == expected
+    assert [x.args for x in rig.vehicle.setAcceleration.call_args_list] == [
+        ("ego", i / 5, 1) for i in range(11)
+    ]
+    rig.vehicle.changeLane.assert_called_once_with("ego", 2, 4.)
+    assert rig.state().physical_phase == "waiting"
+
+
+@pytest.mark.parametrize("interval", [False, 0, 2, 5.0, "5"])
+def test_reject_unsupported_intervals(interval):
+    with pytest.raises(ValueError, match="None, 1 or 5"):
+        EmpiricalSingleEgoEnv(lateral_decision_interval_steps=interval)
+
+
+def test_expiry_and_motion_remain_independent_across_the_lane_boundary():
+    rig = Rig(road="E75", interval=1)
+    result = rig.apply(1)
+    assert rig.state().physical_phase == "waiting"
+    assert not rig.events("started")
+    rig.advance("E75", 1, position=.03, speed=.3)
+    state = rig.state()
+    assert state.request_phase == "expired"
+    assert state.physical_phase == "moving"
+    assert state.physical_request.request_id == result.request_id
+    assert state.remaining_nominal_time == 0
+    assert rig.events("started")[0].request.request_id == result.request_id
+    assert rig.events("expired")[0].event_id == state.recent_event_id
+    assert rig.apply(1).lateral_disposition == "duplicate_in_motion"
+    rig.advance("E75", 2, position=-1.4, speed=1.)
+    assert rig.apply(1).lateral_disposition == "duplicate_in_motion"
+    for _ in range(2):
+        rig.advance("E75", 2, position=-.6, speed=.0)
+        assert rig.state().physical_phase == "moving"
+    rig.advance("E75", 2, position=-.6, speed=.0)
+    assert rig.state().physical_phase == "idle"
+    assert rig.events("completed")[0].request.request_id == result.request_id
+    assert rig.apply(1).target_lane == 3
+    assert rig.vehicle.changeLane.call_count == 2
+
+
+def test_expiry_without_start_allows_retry_and_zero_leaves_request_unchanged():
+    rig = Rig(road="E75", interval=1)
+    first = rig.apply(1).request_id
+    rig.advance("E75", 1)
+    assert rig.events("expired")[0].reason == "without_observed_motion"
+    assert rig.state().physical_phase == "idle"
+    assert rig.apply(0).lateral_disposition == "zero_intent"
+    assert rig.state().request.request_id == first
+    rig.advance("E75", 1)
+    second = rig.apply(1)
+    assert second.request_id != first and second.overwritten_request_id is None
+
+
+def test_physical_completion_can_leave_a_live_timeline():
+    rig = Rig(interval=1)
+    first = rig.apply(1).request_id
+    rig.advance("E76", 1, position=.04, speed=.4)
+    for _ in range(3):
+        rig.advance("E76", 2, position=-.6)
+    state = rig.state()
+    assert state.physical_phase == "idle" and state.request_phase == "live"
+    assert state.remaining_nominal_time == pytest.approx(3.6)
+    assert state.request.request_id == first
+    with pytest.raises(FrozenInstanceError):
+        state.request.target_lane = 0
+    new = rig.apply(1)
+    assert new.target_lane == 3 and new.overwritten_request_id == first
+    assert rig.events("overwritten")[0].request.overwritten_by == new.request_id
+
+
+def test_retarget_does_not_change_old_physics_until_a_reversal_is_observed():
+    rig = Rig(interval=1)
+    first = rig.apply(1).request_id
+    rig.advance("E76", 1, position=.02, speed=.2)
+    old_event = rig.state().recent_event_id
+    assert rig.apply(0).lateral_disposition == "zero_intent"
+    rig.advance("E76", 1, position=.06, speed=.4)
+    redirect = rig.apply(-1)
+    assert redirect.redirect_intent and redirect.overwritten_request_id == first
+    assert redirect.target_lane == 0
+    rig.advance("E76", 1, position=.11, speed=.5)
+    assert rig.state().physical_request.request_id == first
+    assert rig.state().physical_request.overwritten_by == redirect.request_id
+    assert not rig.events("direction_changed") and not rig.events("interrupted")
+    rig.advance("E76", 1, position=.09, speed=-.2)
+    reversal = rig.events("direction_changed")[0]
+    assert (reversal.event_id, reversal.related_request_id) == (old_event, redirect.request_id)
+    assert rig.events("interrupted")[0].reason == "reversed"
+    assert rig.state().physical_request.request_id == redirect.request_id
+
+
+def test_retarget_uses_existing_gate_and_preserves_old_request_when_blocked():
+    gate = Mock()
+    gate.check.side_effect = [{"blocked_by": []}, {"blocked_by": ["rear"]}]
+    rig = Rig(interval=1, gate=gate)
+    first = rig.apply(1).request_id
+    rig.advance("E76", 1, position=.02, speed=.2)
+    rejected = rig.apply(-1)
+    assert rejected.redirect_intent and rejected.lateral_disposition == "gate_blocked"
+    assert rig.state().request.request_id == first
+    assert not rig.events("overwritten")
+
+
+def test_start_at_inclusive_deadline_and_terminate_with_record():
+    rig = Rig(interval=1)
+    first = rig.apply(1).request_id
+    for _ in range(40):
+        rig.advance("E76", 1)
+    assert rig.state().request_phase == "live"
+    rig.advance("E76", 1, position=.01, speed=.1)
+    assert rig.state().physical_request.request_id == first
+    rig.control.observe_after_step("Collision")
+    rig.control.finish("Collision")
+    state = rig.state()
+    assert state.request is state.physical_request is state.lateral_speed is None
+    assert not state.lateral_decision_due
+    assert state.recent_request_id == first
+    assert len(rig.events("cleared")) == 1
+    assert rig.events("interrupted")[0].reason == "Collision"
+    reset = Rig(interval=1)
+    assert reset.state().active_step == 0 and reset.state().recent_request_id is None
+    assert reset.apply(1).request_id != first
+
+
+def test_junction_preserves_unknown_motion_then_recovers_after_stable_samples():
+    rig = Rig(road="E75", interval=1)
+    first = rig.apply(1).request_id
+    rig.advance("E75", 1, position=.02, speed=.2)
+    old_event = rig.state().recent_event_id
+    for road in (":J104_0", "E76"):
+        rig.advance(road, 2, position=.2, speed=.5)
+        state = rig.state()
+        assert state.physical_phase == "unknown"
+        assert state.recent_event_id == old_event
+        assert not state.physical_request.mapping_valid
+        assert rig.apply(-1).lateral_disposition == "road_mapping_unknown"
+    assert not rig.events("completed")
+    for _ in range(3):
+        rig.advance("E76", 2)
+    assert rig.events("unknown")[0].request.request_id == first
+    assert rig.state().physical_phase == "idle"
+    assert rig.apply(-1).target_lane == 1
+
+
+@pytest.mark.parametrize("lane,position", [(1, .12), (2, -1.35)])
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_conflicting_request_r1_continuation(lane, position, direction):
+    rig = Rig(interval=5)
+    first = rig.apply(1)
+    for _ in range(5):
+        rig.advance("E76", 1, position=.04, speed=.4)
+    right = rig.apply(-1)
+    assert right.target_lane == 0 and right.overwritten_request_id == first.request_id
+    for _ in range(5):
+        rig.advance("E76", lane, position=position, speed=.4)
+    state = rig.state()
+    third = rig.apply(direction)
+    assert third.candidate_lane == lane + direction
+    if (lane, direction) == (1, -1):
+        assert third.lateral_disposition == "duplicate_live_request"
+        assert rig.state().request == state.request
+        assert rig.vehicle.changeLane.call_count == 2
+    else:
+        assert third.target_lane == lane + direction
+        assert third.overwritten_request_id == right.request_id
+        assert rig.state().request.nominal_deadline == 5.0
+    assert rig.state().physical_request == state.physical_request
+    assert not rig.events("direction_changed")
+
+
+@pytest.mark.parametrize("lane,position", [(1, .12), (2, -1.35)])
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_expired_redirection_does_not_restore_original_intent(lane, position, direction):
+    rig = Rig(interval=5)
+    first = rig.apply(1)
+    for _ in range(5):
+        rig.advance("E76", 1, position=.04, speed=.4)
+    right = rig.apply(-1)
+    for _ in range(45):
+        rig.advance("E76", lane, position=position, speed=.4)
+    assert rig.state().request_phase == "expired"
+    assert rig.state().request.request_id == right.request_id
+    assert rig.state().physical_request.request_id == first.request_id
+    change = rig.apply(direction)
+    assert change.target_lane == lane + direction
+    assert change.overwritten_request_id is None
+    assert rig.state().request.nominal_deadline == 9.0
+    assert rig.state().physical_request.request_id == first.request_id
+
+
+def test_rejected_reassertion_preserves_latest_timeline():
+    gate = Mock()
+    gate.check.side_effect = [{"blocked_by": []}, {"blocked_by": []}, {"blocked_by": ["rear"]}]
+    rig = Rig(interval=1, gate=gate)
+    rig.apply(1)
+    rig.advance("E76", 1, position=.04, speed=.4)
+    right = rig.apply(-1)
+    rig.advance("E76", 1, position=.08, speed=.4)
+    state = rig.state()
+    result = rig.apply(1)
+    assert result.lateral_disposition == "gate_blocked"
+    assert result.candidate_lane == 2 and result.request_id is None
+    assert rig.state().request == state.request
+    assert rig.state().request.request_id == right.request_id

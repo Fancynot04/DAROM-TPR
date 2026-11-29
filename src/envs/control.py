@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .lane_change import ExitLaneChangeTracker
+from .lane_change_execution import LaneChangeExecution, LaneSample, validate_lateral_interval
 
 
 MAX_ACCEL = 5.0
@@ -19,7 +20,7 @@ LANE_CHANGE_EDGES = frozenset(
 
 EXIT_EDGES = frozenset(("E76", "E77"))
 EXIT_LANE_CHANGE_DURATION = 4.0
-UNIFORM_REQUEST_DURATIONS = (0.0, 0.1, 0.5, 1.0, 4.0)
+UNIFORM_REQUEST_DURATIONS = (0.0, 0.1, 0.5, 1.0, 2.0, 4.0)
 DEFAULT_UNIFORM_REQUEST_DURATION = 0.1
 
 
@@ -84,6 +85,12 @@ class ControlResult:
     speed_limited: bool
     lane_duration: float = 0.0
     lane_change_gate: dict | None = None
+    lateral_decision_due: bool = True
+    lateral_disposition: str | None = None
+    redirect_intent: bool = False
+    request_id: str | None = None
+    overwritten_request_id: str | None = None
+    candidate_lane: int | None = None
 
 
 def parse_action(action):
@@ -126,12 +133,15 @@ class EgoController:
     """控制一辆 Ego，不负责推进 SUMO 时钟。"""
 
     def __init__(self, conn, ego_id: str, speed_mode=DEFAULT_SPEED_MODE, lane_change_gate=None, *,
-                 lane_change_request=LaneChangeRequest()):
+                 lane_change_request=LaneChangeRequest(), lateral_decision_interval_steps=None):
         self.lane_change_request = lane_change_request
         self.conn = conn
         self.ego_id = ego_id
         self.speed_mode = int(speed_mode)
-        self.exit_change = ExitLaneChangeTracker()
+        validate_lateral_interval(lateral_decision_interval_steps)
+        self.lateral_interval = lateral_decision_interval_steps
+        self.execution = LaneChangeExecution(ego_id) if self.lateral_interval is not None else None
+        self.exit_change = ExitLaneChangeTracker() if self.execution is None else None
         self.lane_change_gate = lane_change_gate
 
     def configure(self):
@@ -141,8 +151,10 @@ class EgoController:
 
         vehicle.setLaneChangeMode(self.ego_id, 0)
         vehicle.setSpeedMode(self.ego_id, self.speed_mode)
+        if self.execution is not None:
+            self.execution.initialize(LaneSample.read(self.conn, self.ego_id))
 
-    def apply_action(self, action, *, active_lane_change=None) -> ControlResult:
+    def apply_action(self, action, *, active_lane_change=None, active_step=None) -> ControlResult:
         """向 SUMO 提交动作，但不推进 simulationStep。"""
 
         vehicle = self.conn.vehicle
@@ -165,37 +177,53 @@ class EgoController:
                 f"Ego overspeed: {speed:.4f} m/s"
             )
 
-        # 1. 处理横向换道
         target_lane = None
         duration = 0.0
         gate_decision = None
+        request_id = overwritten = None
+        redirect = False
+        disposition = None
+        candidate = lane + direction
+        if self.execution is not None:
+            active_lane_change = None
+            if type(active_step) is not int or active_step < 0:
+                raise ValueError("active_step is required for asynchronous control")
+            now = float(self.conn.simulation.getTime())
+            due = active_step % self.lateral_interval == 0
+            if not due:
+                disposition = "off_cycle"
+            elif direction == 0:
+                disposition = "zero_intent"
+            else:
+                disposition, redirect = self.execution.intent(road, direction, candidate, now)
+                if road not in LANE_CHANGE_EDGES:
+                    disposition = "road_mapping_unknown" if road.startswith(":") else "road_disallowed"
+        else:
+            due = True
+            extending = active_lane_change == (lane, direction)
+            if direction == 0 or road not in LANE_CHANGE_EDGES or extending:
+                disposition = "legacy_no_request"
 
-        # The lane index can flip while the body is still crossing the lane line.
-        # A repeated same-direction action must not request another lane at that point.
-        extending_change = active_lane_change == (lane, direction)
-        if direction != 0 and road in LANE_CHANGE_EDGES and not extending_change:
-            candidate = lane + direction
-            lane_count = self.conn.edge.getLaneNumber(road)
-
-            valid_target = 0 <= candidate < lane_count
-            if valid_target and self.lane_change_gate is not None and active_lane_change != (candidate, direction):
-                gate_decision = self.lane_change_gate.check(vehicle, self.ego_id, direction, speed, candidate)
-
-            if valid_target and not (gate_decision and gate_decision["blocked_by"]):
-                duration = self.lane_change_request.for_edge(road)
-
-                vehicle.changeLane(
-                    self.ego_id,
-                    candidate,
-                    duration,
-                )
-                target_lane = candidate
-                
-                if road == "E77":
-                    if candidate == 0:
-                        self.exit_change.request(self.conn)
-                    else:
-                        self.exit_change.reset()
+        if disposition is None:
+            if not 0 <= candidate < self.conn.edge.getLaneNumber(road):
+                disposition = "invalid_target"
+            else:
+                if self.lane_change_gate is not None and active_lane_change != (candidate, direction):
+                    gate_decision = self.lane_change_gate.check(vehicle, self.ego_id, direction, speed, candidate)
+                if gate_decision and gate_decision["blocked_by"]:
+                    disposition = "gate_blocked"
+                else:
+                    duration = self.lane_change_request.for_edge(road)
+                    vehicle.changeLane(self.ego_id, candidate, duration)
+                    target_lane = candidate
+                    disposition = "submitted"
+                    if self.execution is not None:
+                        request_id, overwritten = self.execution.submit(road, lane, candidate, direction, now, duration)
+                    elif road == "E77":
+                        if candidate == 0:
+                            self.exit_change.request(self.conn)
+                        else:
+                            self.exit_change.reset()
 
         # 2. 处理纵向加速度
         executed_accel = limit_acceleration(
@@ -215,18 +243,37 @@ class EgoController:
             target_lane=target_lane,
             speed_limited=executed_accel < accel,
             lane_duration=duration,
-            lane_change_gate=gate_decision,
+            lane_change_gate=gate_decision, lateral_decision_due=due, lateral_disposition=disposition,
+            redirect_intent=redirect, request_id=request_id, overwritten_request_id=overwritten,
+            candidate_lane=candidate if due and direction else None,
         )
 
-    def observe_after_step(self):
-        """在 SumoWorld.step() 之后调用。"""
-        self.exit_change.observe(
-            self.conn, self.ego_id
-        )
+    def observe_after_step(self, terminal_reason=None):
+        """Read the physical state after one SUMO tick."""
+        if self.execution is None:
+            self.exit_change.observe(self.conn, self.ego_id)
+        elif terminal_reason is not None or self.ego_id not in self.conn.vehicle.getIDList():
+            self.finish(terminal_reason or "vehicle_removed")
+        else:
+            self.execution.observe(LaneSample.read(self.conn, self.ego_id))
+
+    def finish(self, reason):
+        if self.execution is None:
+            self.exit_change.reset()
+        else:
+            self.execution.finish(float(self.conn.simulation.getTime()), reason)
+
+    def control_state(self, active_step):
+        return self.execution.snapshot(active_step, self.lateral_interval) if self.execution is not None else None
 
     @property
     def active_change_to_zero(self):
-        """提供给 Missed Exit 判定的状态。"""
-        return self.exit_change.active_to_zero(
-            self.conn, self.ego_id
-        )
+        """Provide evidence of recent movement toward E77_0."""
+        if self.execution is None:
+            return self.exit_change.active_to_zero(self.conn, self.ego_id)
+        state = self.execution.snapshot(0, self.lateral_interval)
+        request = state.physical_request
+        now = float(self.conn.simulation.getTime())
+        return bool(state.physical_phase == "moving" and request and request.road == "E77"
+                    and request.target_lane == 0 and self.conn.vehicle.getLaneIndex(self.ego_id) != 0
+                    and now - request.last_motion_time < 2.0)
