@@ -9,10 +9,15 @@ import subprocess
 from tempfile import mkdtemp
 from xml.etree import ElementTree as ET
 
+import numpy as np
 import traci
 
 from src.experiment_tracking import sha256
 from .control import LaneChangeRequest
+from .j2_observation import (
+    ACTOR_DIM, CRITIC_DIM, J2_ASYNC_OBS_V1, J2ObservationSnapshot,
+    observation_schema, remaining_d3_entry_distance,
+)
 from .multi_ego_env import EmpiricalSingleEgoEnv
 from .sumo_world import SUMO_DIR, SumoWorld
 
@@ -146,11 +151,52 @@ class J2CommonWorld(SumoWorld):
 class J2CommonEnv(EmpiricalSingleEgoEnv):
     """Shared A/B execution protocol, available independently of any Actor."""
 
-    def __init__(self, config, binary, work_dir, *, route_sha256=None):
+    def __init__(self, config, binary, work_dir, *, route_sha256=None,
+                 observation_version=J2_ASYNC_OBS_V1, reward_config=None):
+        if observation_version not in (J2_ASYNC_OBS_V1, "legacy"):
+            raise ValueError(f"Unsupported J2 observation version: {observation_version}")
         self.j2_world = J2CommonWorld(config, binary, work_dir, route_sha256)
         super().__init__(route_file=self.j2_world.route_file, collect_control_trace=True,
                          lateral_decision_interval_steps=5, decision_intent_history=True,
-                         lane_change_request=LaneChangeRequest("uniform", 4.0))
+                         lane_change_request=LaneChangeRequest("uniform", 4.0), reward_config=reward_config)
+        self.observation_version = observation_version
+        self._observation_snapshot = None
+        if observation_version == J2_ASYNC_OBS_V1:
+            self.target_exit_dim = 0
+
+    def observation_snapshot(self):
+        """Return the versioned Actor/Critic pair for the next active action."""
+        return self._observation_snapshot
+
+    def _update_policy_observations(self, observations, infos):
+        if self.observation_version == "legacy":
+            return super()._update_policy_observations(observations, infos)
+
+        ego_id = "ego"
+        info = infos[ego_id]
+        self._observation_snapshot = None
+        info["observation_version"] = self.observation_version
+        if info["status"] != "active":
+            self.policy_observations.setdefault(ego_id, np.zeros(ACTOR_DIM, dtype=np.float32))
+            info.update(observation_ready=False, observation_age=None, sampled_delay=None, received_packet=False)
+            return
+
+        state = self.control_state(ego_id)
+        traffic = observations[ego_id]
+        ego = traffic[0].copy()
+        distance = remaining_d3_entry_distance(self.world.conn.vehicle, ego_id, state.road)
+        ego[0] = distance
+
+        if ego_id not in self.delay_buffer.active:
+            delayed = self.delay_buffer.activate(ego_id, traffic)
+        else:
+            delayed = self.delay_buffer.update(ego_id, traffic)
+        policy = self.action_history.encode(ego_id, delayed.observation, delay=delayed.age)
+        snapshot = J2ObservationSnapshot.capture(state, info["simulation_time"], delayed.age, policy, traffic, ego)
+        self._observation_snapshot = snapshot
+        self.policy_observations[ego_id] = snapshot.actor
+        info.update(observation_ready=True, observation_age=delayed.age, sampled_delay=delayed.sampled_delay,
+                    received_packet=delayed.received_packet, remaining_d3_entry_distance_m=distance)
 
     def make_world(self, seed):
         return self.j2_world
@@ -169,11 +215,19 @@ class J2CommonEnv(EmpiricalSingleEgoEnv):
                 ego_route=effective[0], speed_mode=effective[1], lane_change_mode=effective[2],
                 max_speed_lat=effective[3], lateral_interval_steps=self.lateral_decision_interval_steps,
                 lane_change_request=self.lane_change_request.settings(),
+                observation_version=self.observation_version,
             )
+            if self.observation_version == J2_ASYNC_OBS_V1:
+                self.j2_world.runtime.update(observation_schema=observation_schema(),
+                                             actor_observation_dim=ACTOR_DIM, critic_observation_dim=CRITIC_DIM)
             return result
         except Exception:
             self.close()
             raise
+
+    def close(self):
+        self._observation_snapshot = None
+        super().close()
 
 
 def add_j2_rollout_arguments(parser):
