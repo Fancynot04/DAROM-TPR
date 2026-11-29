@@ -1064,4 +1064,6 @@ class EmpiricalSingleEgoEnv(MultiEgoEnv):
     def __init__(self, scenario="empirical_easy", *, speed_mode=DEFAULT_SPEED_MODE, **kwargs):
         if speed_mode != DEFAULT_SPEED_MODE:
             raise ValueError("Empirical V1 requires SpeedMode=32")
+        if {"stalled_terminate", "stalled_shadow", "stalled_block_grace_s", "stalled_match_route_links"} & kwargs.keys():
+            raise TypeError("Stalled options are unavailable in single-Ego environments")
         super().__init__(scenario=scenario, speed_mode=speed_mode, **kwargs)

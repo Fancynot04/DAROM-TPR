@@ -4,7 +4,7 @@
 
 ## 当前开发状态
 
-J2 单 Ego 的 A/B 公共执行层、观测和 DAROM-GRU 编码器已接入，并通过 SUMO 1.18.0 的脚本回放验证。公共配置每 0.1 s 更新纵向动作，每 0.5 s 接受一次横向意图，换道请求的名义有效期统一为 4.0 s。A/B 策略头、Q 网络和 SAC 训练接入待开发，本阶段训练步数为 0。 [公共入口与执行协议](docs/sumo_environment_specification.md#ab-公共运行入口)
+J2 单 Ego 的 A/B 公共执行层、观测、DAROM-GRU 编码器和周期掩码 SAC 已接入。公共配置每 0.1 s 更新纵向动作，每 0.5 s 接受一次横向意图，换道请求的名义有效期统一为 4.0 s。A 使用共享策略 MLP 并屏蔽非决策步的横向分量，B 仅在横向决策步运行独立横向头。两组均已通过 Easy 44001 的短程训练和 checkpoint 加载评估。 [公共入口与执行协议](docs/sumo_environment_specification.md#ab-公共运行入口)
 
 ## Actor 与 Critic 输入
 
@@ -18,7 +18,15 @@ J2 单 Ego 的 A/B 公共执行层、观测和 DAROM-GRU 编码器已接入，�
 | 通信观测年龄 | `133`，单位为仿真步 | — |
 | 实时横向控制 | `134:139`，依次为横向偏移、横向速度、物理换道状态、名义有效请求方向、横向周期阶段 | `93:98` 同 Actor |
 
-固定 O3→D3 的入口距离在进入 D3 后为 0，观测省略出口编码和剩余换道数。98 维仅指 Critic 状态。Actor 的 [J2 DAROM-GRU 编码器](src/agents/j2_darom_encoder.py) 用 GRU 处理动作历史，将五维实时横向状态接入融合层，输出 256 维特征。
+固定 O3→D3 的入口距离在进入 D3 后为 0，观测省略出口编码和剩余换道数。Actor 的 [J2 DAROM-GRU 编码器](src/agents/j2_darom_encoder.py) 用 GRU 处理动作历史，将五维实时横向状态接入融合层，输出 256 维特征。联合 Twin-Q 的每个 Q 接收 98 维实时状态和 2 维周期掩码动作。
+
+## J2 训练与评估入口
+
+独立入口为 `python -B -m src.j2_training`，子命令为 `train` 和 `evaluate`。训练需要指定 `--variant A` 或 `--variant B`、`--steps`、冻结场景 `--config`、官方 SUMO 1.18.0 的 `--sumo-binary` 和新的 `--output` 目录。归档场景同时需要 `--route-sha256`。评估使用同样的场景参数和 `--checkpoint`，取对应 Actor 的确定性动作。输出包含逐步执行日志、训练更新日志、回合指标与 checkpoint。 [训练入口源码](src/j2_training.py)
+
+J2 任务时限为 2,500 个有效控制步。任务超时计为驾驶失败，保留 −400 任务惩罚并关闭 bootstrap。单 Ego 不提供 `Stalled` 终止选项，停车和低速仍作为诊断统计。外部训练预算截断保留下一真实快照并继续 bootstrap。
+
+完整续训文件 `resume-latest.pt` 只在真实回合结束、Replay 和优化器结算完成后保存，并保留 `resume-previous.pt`。`train --resume <文件> --steps <累计预算>` 或 `--additional-steps <追加步数>` 使用新的输出目录，日志保持全局编号。`--pause-after-episode <回合编号>` 可在指定真实回合边界保存后退出。`checkpoint.pt` 和 `step-*.pt` 为评估权重，亦可通过 `--init-weights` 开始新的训练状态。 [终止与续训规范](docs/sumo_environment_specification.md#j2-任务终止与回合边界续训)
 
 ## 冻结背景
 
@@ -70,3 +78,5 @@ python -B -m src.envs.statistical_background \
 | `f2a146` | Native No-LC 的 30 个配对回合 |
 | `4a4313` | A/B 公共执行入口、连续重定向与脚本调度验证 |
 | `66d0cf` | 公共观测和 DAROM-GRU 验证。110 项测试通过，A/B 在 1,927 个配对控制步的观测与命令一致 |
+| `174e0e` | A/B 周期掩码 SAC 冒烟。Easy 44001，每组 2,000 个控制步与 1,489 次优化更新 |
+| `7372df` | 任务终止与回合边界续训。A/B 各自恢复后的 180 个控制步和 90 次更新与连续运行一致 |

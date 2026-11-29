@@ -1,0 +1,204 @@
+"""Versioned J2 policy weights and atomic episode-boundary training snapshots."""
+
+from copy import deepcopy
+from dataclasses import asdict
+from inspect import signature
+from pathlib import Path
+from time import perf_counter
+import os
+import random
+from uuid import uuid4
+
+import numpy as np
+import torch
+
+from src.agents.j2_policy import ACTION_SCALE, POLICY_WIDTHS
+from src.envs.j2_common import EGO_ROUTE, VERSION
+from src.envs.j2_learning import REWARD_VERSION, TERMINATION_VERSION
+from src.envs.j2_observation import observation_schema
+from src.experiment_tracking import atomic_write, runtime_versions, sha256
+
+
+CHECKPOINT_VERSION = 2
+NETWORK_VERSION = "j2_darom_twin_q_v1"
+ACTION_VERSION = "j2_period_masked_joint_action_v1"
+TRAFFIC_STRATEGY = "fixed_input_config_v1"
+ACTION_SEMANTICS = {"range": [-ACTION_SCALE, ACTION_SCALE], "lateral_period_steps": 5,
+                    "replay": "longitudinal_and_period_masked_continuous_lateral_intent",
+                    "log_density": "normalized_tanh_per_dimension"}
+
+
+def network_layout(variant):
+    width = POLICY_WIDTHS[variant]
+    return {"encoder": {"traffic": [93, 64, 64], "gru": [20, 2, 64], "fusion": [134, 128, 256]},
+            "policy_heads": [[256, width, width, 2]] if variant == "A" else [[256, width, width, 1]] * 2,
+            "twin_q": [100, 256, 256, 1]}
+
+
+def model_contract(variant):
+    return {"variant": variant, "network_version": NETWORK_VERSION, "networks": network_layout(variant),
+            "observation": observation_schema(), "action_version": ACTION_VERSION, "action_semantics": ACTION_SEMANTICS}
+
+
+def source_hashes():
+    root = Path(__file__).resolve().parents[1]
+    tracked = ["src/j2_training.py", "src/j2_checkpoint.py", "src/experiment_tracking.py", "src/geometry.py"]
+    tracked.extend(str(path.relative_to(root)) for path in (root / "src/agents").glob("j2_*.py"))
+    for folder in ("envs", "rewards"):
+        tracked.extend(str(path.relative_to(root)) for path in (root / "src" / folder).glob("*.py"))
+    return {name: sha256(root / name) for name in sorted(tracked)}
+
+
+def backend_contract(device):
+    device = torch.device(device)
+    if device.type not in ("cpu", "cuda"):
+        raise ValueError("J2 exact resume supports CPU and CUDA devices")
+    return {"device": str(device), "libraries": runtime_versions(), "threads": torch.get_num_threads(),
+            "interop_threads": torch.get_num_interop_threads(), "deterministic": torch.are_deterministic_algorithms_enabled(),
+            "matmul_precision": torch.get_float32_matmul_precision(),
+            "cuda": str(torch.version.cuda) if device.type == "cuda" else None,
+            "cuda_devices": [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())]
+            if device.type == "cuda" else [],
+            "cudnn_deterministic": torch.backends.cudnn.deterministic,
+            "cudnn_benchmark": torch.backends.cudnn.benchmark,
+            "cuda_matmul_tf32": torch.backends.cuda.matmul.allow_tf32, "cudnn_tf32": torch.backends.cudnn.allow_tf32}
+
+
+def training_contract(trainer, env, seed, checkpoint_every, device):
+    runtime = env.j2_world.runtime
+    tracker = env.reward_tracker
+    return {**model_contract(trainer.actor.variant), "sac": asdict(trainer.config), "train_seed": seed,
+            "reward_version": REWARD_VERSION, "reward_config": asdict(tracker.config),
+            "reward_protocol": asdict(tracker.protocol),
+            "termination_version": TERMINATION_VERSION, "max_active_steps": env.max_active_steps,
+            "traffic": {"strategy": TRAFFIC_STRATEGY, "seed": runtime["seed"],
+                        **{key: runtime[key] for key in ("config_sha256", "net_sha256", "input_route_sha256",
+                                                         "route_sha256", "binary_sha256")}},
+            "executor": {"sumo": VERSION, "route": list(EGO_ROUTE), "dt": .1, "resolution": .8,
+                         "lateral_speed_max": 1.0, "speed_mode": env.speed_mode, "lane_change_mode": 0,
+                         "lateral_period_steps": env.lateral_decision_interval_steps,
+                         "lane_change_request": env.lane_change_request.settings(), "target": "R1",
+                         "decision_intent_history": env.decision_intent_history,
+                         "delay_max_steps": env.delay_buffer.max_delay},
+            "scheduling": {"checkpoint_every": checkpoint_every, "online_evaluation": "disabled"},
+            "backend": backend_contract(device), "source_hashes": source_hashes()}
+
+
+def read_checkpoint(path):
+    options = {"weights_only": True, "map_location": "cpu"}
+    if "mmap" in signature(torch.load).parameters:
+        options["mmap"] = True
+    return torch.load(path, **options)
+
+
+def validate_weights(state, expected_variant=None):
+    variant = state.get("variant")
+    version = state.get("version")
+    if variant not in ("A", "B") or (expected_variant is not None and expected_variant != variant):
+        raise ValueError("Incompatible J2 checkpoint variant")
+    expected = model_contract(variant)
+    if version == 1 and "kind" not in state:
+        # Historical J2 evaluation checkpoints carry the same weights and observation layout.
+        expected.pop("network_version")
+        expected.pop("action_version")
+    elif version != CHECKPOINT_VERSION or state.get("kind") not in ("evaluation", "resume"):
+        raise ValueError("Incompatible J2 checkpoint format")
+    if any(state.get(key) != value for key, value in expected.items()):
+        raise ValueError("Incompatible J2 checkpoint observation layout, network or action semantics")
+    return variant
+
+
+def require_resume(state):
+    if state.get("version") != CHECKPOINT_VERSION or state.get("kind") != "resume":
+        raise ValueError("Full resume requires a versioned episode-boundary resume checkpoint")
+    if not state.get("episode_boundary"):
+        raise ValueError("J2 resume checkpoint is not at an episode boundary")
+
+
+def validate_resume(state, contract):
+    require_resume(state)
+    validate_weights(state, contract["variant"])
+    missing = sorted(key for key, value in contract.items() if state["contract"].get(key) != value)
+    missing += [key for key in ("reward_version", "termination_version", "sac", "train_seed")
+                if state.get(key) != contract[key] and key not in missing]
+    if missing:
+        raise ValueError("Incompatible J2 full resume: " + ", ".join(missing))
+    progress = state["progress"]
+    traffic = state["next_traffic"]
+    replay = state["replay"]
+    steps = progress["steps"]
+    expected = {"strategy": TRAFFIC_STRATEGY, "seed": contract["traffic"]["seed"],
+                "episode_index": progress["episodes"]}
+    if (traffic != expected or progress["episodes"] <= 0 or progress["episodes"] > steps
+            or progress["warmup_steps"] != min(steps, contract["sac"]["learning_starts"])
+            or replay["size"] != min(steps, contract["sac"]["replay_capacity"])
+            or replay["position"] != steps % contract["sac"]["replay_capacity"]
+            or progress["replay_size"] != replay["size"]
+            or any(progress[key] <= steps for key in ("next_resume_step", "next_eval_checkpoint_step"))):
+        raise ValueError("Invalid J2 resume progress, replay cursor or next traffic state")
+
+
+def capture_rng(warmup, device):
+    algorithm, keys, pos, cached, value = np.random.get_state()
+    return {"python": random.getstate(), "numpy": [algorithm, keys.tolist(), pos, cached, value],
+            "torch_cpu": torch.random.get_rng_state(),
+            "torch_cuda": torch.cuda.get_rng_state_all() if torch.device(device).type == "cuda" else [],
+            "warmup": deepcopy(warmup.bit_generator.state)}
+
+
+def restore_rng(state, warmup, device):
+    name, keys, pos, cached, value = state["numpy"]
+    random.setstate(state["python"])
+    np.random.set_state((name, np.array(keys, dtype=np.uint32), pos, cached, value))
+    if torch.device(device).type == "cuda":
+        if len(state["torch_cuda"]) != torch.cuda.device_count():
+            raise ValueError("J2 resume CUDA RNG device count differs")
+        torch.cuda.set_rng_state_all(state["torch_cuda"])
+    torch.random.set_rng_state(state["torch_cpu"])
+    warmup.bit_generator.state = deepcopy(state["warmup"])
+
+
+def evaluation_payload(trainer, progress, runtime, seed):
+    return {"version": CHECKPOINT_VERSION, "kind": "evaluation", **model_contract(trainer.actor.variant),
+            "sac": asdict(trainer.config), "reward_version": REWARD_VERSION, "termination_version": TERMINATION_VERSION,
+            "runtime": runtime, "train_seed": seed, "progress": dict(progress), "actor": trainer.actor.state_dict()}
+
+
+def resume_payload(trainer, replay, progress, contract, runtime, warmup, device, collector):
+    if (collector.pending is not None or collector.env.observation_snapshot() is not None
+            or not collector.env.terminations["ego"] or collector.env.terminal_reasons["ego"] is None):
+        raise RuntimeError("Full checkpoint requires a settled episode boundary")
+    return {**evaluation_payload(trainer, progress, runtime, contract["train_seed"]), "kind": "resume",
+            "episode_boundary": True, "contract": contract, "critic": trainer.critic.state_dict(),
+            "target_critic": trainer.target_critic.state_dict(), "alpha": float(trainer.log_alpha.detach().exp()),
+            "log_alpha": trainer.log_alpha.detach(), "replay": replay.state_dict(), "rng": capture_rng(warmup, device),
+            "next_traffic": {"strategy": TRAFFIC_STRATEGY, "seed": contract["traffic"]["seed"],
+                             "episode_index": progress["episodes"]},
+            "optimizers": {name: getattr(trainer, f"{name}_optimizer").state_dict()
+                           for name in ("actor", "critic", "alpha")}}
+
+
+def restore_training(state, trainer, replay):
+    for name in ("actor", "critic", "target_critic"):
+        getattr(trainer, name).load_state_dict(state[name], strict=True)
+    with torch.no_grad():
+        trainer.log_alpha.copy_(state["log_alpha"])
+    for name in ("actor", "critic", "alpha"):
+        getattr(trainer, f"{name}_optimizer").load_state_dict(state["optimizers"][name])
+    replay.load_state_dict(state["replay"])
+
+
+def save_checkpoint(path, state, *, rotate=False):
+    start = perf_counter()
+    if rotate:
+        # Publish a fully written candidate only after preserving the current generation.
+        candidate = path.with_name(f".{path.name}.{uuid4().hex}.candidate")
+        atomic_write(candidate, lambda stream: torch.save(state, stream))
+        if path.exists():
+            backup = path.with_name(f".{path.name}.{uuid4().hex}.backup")
+            os.link(path, backup)
+            os.replace(backup, path.with_name("resume-previous.pt"))
+        os.replace(candidate, path)
+    else:
+        atomic_write(path, lambda stream: torch.save(state, stream))
+    return {"path": str(path.resolve()), "bytes": path.stat().st_size, "seconds": perf_counter() - start}
