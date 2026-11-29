@@ -17,6 +17,8 @@ from src.envs.j2_common import EGO_ROUTE, VERSION
 from src.envs.j2_learning import REWARD_VERSION, TERMINATION_VERSION
 from src.envs.j2_observation import observation_schema
 from src.experiment_tracking import atomic_write, runtime_versions, sha256
+from src.j2_r0 import LEGACY_ENTRY_PREDECESSORS, POST_R0_ENTRY_HASHES, R0_VERSION
+from src.j2_speed_stalled import SPEED_STALLED_ENTRY_HASHES, SPEED_STALLED_VERSION
 
 
 CHECKPOINT_VERSION = 2
@@ -67,10 +69,17 @@ def backend_contract(device):
 def training_contract(trainer, env, seed, checkpoint_every, device):
     runtime = env.j2_world.runtime
     tracker = env.reward_tracker
+    reward_version = getattr(env, "reward_version", REWARD_VERSION)
+    hashes = source_hashes()
+    reward_source = {R0_VERSION: "j2_r0.py", SPEED_STALLED_VERSION: "j2_speed_stalled.py"}.get(reward_version)
+    if reward_source:
+        hashes[f"src/{reward_source}"] = sha256(Path(__file__).with_name(reward_source))
     return {**model_contract(trainer.actor.variant), "sac": asdict(trainer.config), "train_seed": seed,
-            "reward_version": REWARD_VERSION, "reward_config": asdict(tracker.config),
+            "reward_version": reward_version, "reward_config": asdict(tracker.config),
+            **({"reward_parameters": dict(env.reward_parameters)} if reward_source else {}),
             "reward_protocol": asdict(tracker.protocol),
-            "termination_version": TERMINATION_VERSION, "max_active_steps": env.max_active_steps,
+            "termination_version": getattr(env, "termination_version", TERMINATION_VERSION),
+            "max_active_steps": env.max_active_steps,
             "traffic": {"strategy": TRAFFIC_STRATEGY, "seed": runtime["seed"],
                         **{key: runtime[key] for key in ("config_sha256", "net_sha256", "input_route_sha256",
                                                          "route_sha256", "binary_sha256")}},
@@ -81,7 +90,7 @@ def training_contract(trainer, env, seed, checkpoint_every, device):
                          "decision_intent_history": env.decision_intent_history,
                          "delay_max_steps": env.delay_buffer.max_delay},
             "scheduling": {"checkpoint_every": checkpoint_every, "online_evaluation": "disabled"},
-            "backend": backend_contract(device), "source_hashes": source_hashes()}
+            "backend": backend_contract(device), "source_hashes": hashes}
 
 
 def read_checkpoint(path):
@@ -119,8 +128,18 @@ def validate_resume(state, contract):
     require_resume(state)
     validate_weights(state, contract["variant"])
     missing = sorted(key for key, value in contract.items() if state["contract"].get(key) != value)
+    version = contract["reward_version"]
+    if "source_hashes" in missing and state.get("reward_version") == version:
+        hashes = contract["source_hashes"]
+        if all(hashes.get(key) == value for key, value in SPEED_STALLED_ENTRY_HASHES.items()):
+            predecessors = {REWARD_VERSION: (*LEGACY_ENTRY_PREDECESSORS, POST_R0_ENTRY_HASHES),
+                            R0_VERSION: (POST_R0_ENTRY_HASHES,)}.get(version, ())
+            if any(state["contract"].get("source_hashes") == {**hashes, **prior} for prior in predecessors):
+                missing.remove("source_hashes")
     missing += [key for key in ("reward_version", "termination_version", "sac", "train_seed")
                 if state.get(key) != contract[key] and key not in missing]
+    if state.get("reward_parameters") != contract.get("reward_parameters") and "reward_parameters" not in missing:
+        missing.append("reward_parameters")
     if missing:
         raise ValueError("Incompatible J2 full resume: " + ", ".join(missing))
     progress = state["progress"]
@@ -159,8 +178,11 @@ def restore_rng(state, warmup, device):
 
 
 def evaluation_payload(trainer, progress, runtime, seed):
+    reward_version = runtime.get("reward_version", REWARD_VERSION)
     return {"version": CHECKPOINT_VERSION, "kind": "evaluation", **model_contract(trainer.actor.variant),
-            "sac": asdict(trainer.config), "reward_version": REWARD_VERSION, "termination_version": TERMINATION_VERSION,
+            "sac": asdict(trainer.config), "reward_version": reward_version,
+            "termination_version": runtime.get("termination_version", TERMINATION_VERSION),
+            **({"reward_parameters": dict(runtime["reward_parameters"])} if "reward_parameters" in runtime else {}),
             "runtime": runtime, "train_seed": seed, "progress": dict(progress), "actor": trainer.actor.state_dict()}
 
 

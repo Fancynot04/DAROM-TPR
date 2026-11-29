@@ -30,6 +30,7 @@ from src.rewards.usp import USPTracker
 class MultiEgoEnv:
     """双 Ego 环境的第一版交互接口。"""
 
+    _driving_recorder = None
     AGENTS = ("ego_1", "ego_2")
     ROUTES = DUAL_EGO_ROUTES
     OBS_SHAPE = (31, 3)
@@ -766,6 +767,8 @@ class MultiEgoEnv:
         # The Emergency Braking terminal rule uses SUMO's per-vehicle Emergency Stop signal.
         # Read independently from metrics so the rule also applies during training.
         emergency_stops = set(sim.getEmergencyStoppingVehiclesIDList())
+        if self._driving_recorder is not None and acting_ids:
+            self._driving_recorder.after_simulation(self, collisions, arrivals, emergency_stops)
 
         present = set(conn.vehicle.getIDList()) if self.collect_metrics or tracker is not None else set()
         step_teleports = set()

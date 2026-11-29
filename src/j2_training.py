@@ -14,16 +14,22 @@ import torch
 from src.agents.j2_policy import ACTION_SCALE, POLICY_WIDTHS, J2Actor
 from src.agents.j2_replay import J2Replay
 from src.agents.j2_sac import J2SAC, J2SACConfig
-from src.envs.j2_learning import J2Collector, J2LearningEnv
-from src.experiment_tracking import git_metadata
+from src.envs.j2_learning import J2Collector, J2LearningEnv, REWARD_VERSION
+from src.envs.j2_driving_evaluation import DrivingEvaluation
+from src.experiment_tracking import git_metadata, sha256
 from src.j2_checkpoint import (
     evaluation_payload, read_checkpoint, require_resume, restore_rng, restore_training,
     resume_payload, save_checkpoint, training_contract, validate_resume, validate_weights,
 )
+from src.j2_r0 import J2R0Env, R0Parameters, R0_VERSION
+from src.j2_speed_stalled import J2SpeedStalledEnv, SPEED_STALLED_VERSION
 
 
 def load_policy(path, device, expected_variant=None):
-    checkpoint = read_checkpoint(path)
+    return _policy_from_checkpoint(read_checkpoint(path), device, expected_variant)
+
+
+def _policy_from_checkpoint(checkpoint, device, expected_variant):
     variant = validate_weights(checkpoint, expected_variant)
     actor = J2Actor(variant).to(device)
     actor.load_state_dict(checkpoint["actor"], strict=True)
@@ -37,6 +43,18 @@ def _write_json(path, value):
 def _append_json(stream, value):
     stream.write(json.dumps(value, allow_nan=False) + "\n")
     stream.flush()
+
+
+def _training_source(manifest):
+    if manifest is None:
+        return git_metadata()
+    source = json.loads(manifest.read_text())
+    commit = source["commit"]
+    if (len(commit) != 40 or any(c not in "0123456789abcdef" for c in commit)
+            or type(source["dirty"]) is not bool):
+        raise ValueError("Invalid snapshot source manifest")
+    return dict(commit=commit, dirty=source["dirty"], manifest_sha256=sha256(manifest),
+                source_checksums_sha256=sha256(manifest.with_name("snapshot.sha256")))
 
 
 @torch.inference_mode()
@@ -98,6 +116,8 @@ class EpisodeLog:
                 "raw_action": step.raw_action.tolist(), "effective_action": step.action.tolist() if step.advanced else None,
                 "reward": step.reward, "terminal_reason": self.reason, "pre_step_terminal": not step.advanced,
                 "intent": intent, "control": step.info["evaluation_metrics"],
+                **({"reward_events": step.info["reward_events"]} if "reward_events" in step.info else {}),
+                **({"stalled": step.info["stalled_shadow"]} if "stalled_shadow" in step.info else {}),
                 "events": step.info["lateral_control_events"], "reward_components": step.info["reward_components"]}
 
     def summary(self, env, episode, global_step):
@@ -118,9 +138,38 @@ class EpisodeLog:
                 }}
 
 
-def _make_env(args):
-    return J2LearningEnv(args.config, args.sumo_binary, args.output / "sumo", route_sha256=args.route_sha256,
-                         max_active_steps=getattr(args, "max_active_steps", 2500))
+def _make_env(args, *, driving_evaluation=None):
+    driving = getattr(args, "driving_evaluation_window", None)
+    parameters = getattr(args, "r0_parameters", None)
+    if driving:
+        driving_evaluation = DrivingEvaluation(args.output / "driving", *driving)
+    if parameters is not None:
+        env_type = J2R0Env
+    elif getattr(args, "reward_version", None) == SPEED_STALLED_VERSION:
+        env_type = J2SpeedStalledEnv
+    else:
+        env_type = J2LearningEnv
+    return env_type(args.config, args.sumo_binary, args.output / "sumo", route_sha256=args.route_sha256,
+                    max_active_steps=getattr(args, "max_active_steps", 2500),
+                    driving_evaluation=driving_evaluation,
+                    **({"parameters": parameters} if parameters is not None else {}))
+
+
+def _resolve_reward(args, checkpoint=None):
+    saved = checkpoint or {}
+    version = getattr(args, "reward_version", None) or saved.get("reward_version", REWARD_VERSION)
+    cost = getattr(args, "time_cost_per_second", None)
+    args.reward_version = version
+    if version == R0_VERSION:
+        if cost is None and saved.get("reward_version") == R0_VERSION:
+            cost = saved.get("reward_parameters", {}).get("time_cost_per_second")
+        if cost is None:
+            raise ValueError("Fresh R0 requires --time-cost-per-second")
+        args.r0_parameters = R0Parameters(cost)
+    elif version in (REWARD_VERSION, SPEED_STALLED_VERSION) and cost is None:
+        args.r0_parameters = None
+    else:
+        raise ValueError("Time cost is only supported with the R0 reward version")
 
 
 def _resolve_training(args, state):
@@ -147,8 +196,9 @@ def _resolve_training(args, state):
         raise ValueError("Pause episode must be beyond the completed episode count")
     values = {**asdict(J2SACConfig()), **saved.get("sac", {})}
     values.update({key: getattr(args, key) for key in values if getattr(args, key) is not None})
-    if values["gamma"] != .99:
-        raise ValueError("J2 training uses fixed gamma=0.99")
+    allowed_gamma = (.99, .995) if getattr(args, "r0_parameters", None) is not None else (.99,)
+    if values["gamma"] not in allowed_gamma:
+        raise ValueError("J2 legacy requires gamma=0.99; R0 also supports explicit gamma=0.995")
     return J2SACConfig(**values)
 
 
@@ -275,6 +325,7 @@ def train(args):
     read_seconds = perf_counter() - load_start
     if args.resume:
         require_resume(state)
+    _resolve_reward(args, state if args.resume else None)
     cfg = _resolve_training(args, state)
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -303,7 +354,8 @@ def train(args):
                                  bytes=checkpoint_path.stat().st_size, seconds=read_seconds + perf_counter() - restore_start)
         del state
         start_step = progress["steps"]
-        _write_json(args.output / "config.json", {"contract": contract, "source": git_metadata(),
+        _write_json(args.output / "config.json", {"contract": contract,
+                    "source": _training_source(getattr(args, "source_manifest", None)),
                     "traffic_input": env.j2_world.runtime, "parameters": trainer.actor.parameter_counts(),
                     "start_step": start_step, "start_episode": progress["episodes"], "target_steps": args.steps,
                     "additional_steps_planned": args.steps - start_step, "checkpoint_input": load_evidence})
@@ -315,7 +367,9 @@ def train(args):
 
 
 def evaluate(args):
-    actor, progress = load_policy(args.checkpoint, args.device, args.variant)
+    checkpoint = read_checkpoint(args.checkpoint)
+    _resolve_reward(args, checkpoint)
+    actor, progress = _policy_from_checkpoint(checkpoint, args.device, args.variant)
     args.output.mkdir(parents=True, exist_ok=False)
     env = _make_env(args)
     collector = J2Collector(env)
@@ -348,10 +402,15 @@ def main():
         for option in ("config", "sumo-binary", "output"):
             command.add_argument(f"--{option}", type=Path, required=True)
         command.add_argument("--route-sha256")
+        command.add_argument("--reward-version", choices=(REWARD_VERSION, R0_VERSION, SPEED_STALLED_VERSION))
+        command.add_argument("--time-cost-per-second", type=float)
         command.add_argument("--device")
         command.add_argument("--torch-threads", type=int, help="Limit PyTorch intra-op CPU threads for this process")
         if name == "evaluate":
             command.add_argument("--checkpoint", type=Path, required=True)
+            command.add_argument("--driving-evaluation-window", type=float, nargs=2,
+                                 metavar=("BEFORE_S", "AFTER_S"),
+                                 help="Record J2 driving evaluation with the specified speed windows in seconds")
         else:
             budget = command.add_mutually_exclusive_group(required=True)
             budget.add_argument("--steps", type=int, help="Cumulative effective control-step budget")
@@ -364,6 +423,7 @@ def main():
             command.add_argument("--max-active-steps", type=int, help="Task time limit (default 2,500; smaller for diagnostics)")
             command.add_argument("--pause-after-episode", type=int, help="Exit after saving this completed episode")
             command.add_argument("--trace-resume", action="store_true", help="Log observations and replay sample slots")
+            command.add_argument("--source-manifest", type=Path, help="Verified source snapshot metadata for non-Git deployments")
             for key, value in asdict(J2SACConfig()).items():
                 command.add_argument("--" + key.replace("_", "-"), type=type(value))
     args = parser.parse_args()

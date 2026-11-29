@@ -22,9 +22,17 @@ J2 单 Ego 的 A/B 公共执行层、观测、DAROM-GRU 编码器和周期掩码
 
 ## J2 训练与评估入口
 
+R0 通过 `--reward-version j2_reward_r0_v1 --time-cost-per-second <每秒成本>` 显式选择，逐步记录 `task`、`time` 和 `total`。新运行使用历史奖励时无需加参数。R0 完整续训校验奖励版本及时间成本。 [R0 计费和续训口径](docs/sumo_environment_specification.md#j2-r0-驾驶奖励)
+
 独立入口为 `python -B -m src.j2_training`，子命令为 `train` 和 `evaluate`。训练需要指定 `--variant A` 或 `--variant B`、`--steps`、冻结场景 `--config`、官方 SUMO 1.18.0 的 `--sumo-binary` 和新的 `--output` 目录。归档场景同时需要 `--route-sha256`。评估使用同样的场景参数和 `--checkpoint`，取对应 Actor 的确定性动作。输出包含逐步执行日志、训练更新日志、回合指标与 checkpoint。 [训练入口源码](src/j2_training.py)
 
-J2 任务时限为 2,500 个有效控制步。任务超时计为驾驶失败，保留 −400 任务惩罚并关闭 bootstrap。单 Ego 不提供 `Stalled` 终止选项，停车和低速仍作为诊断统计。外部训练预算截断保留下一真实快照并继续 bootstrap。
+评估可加 `--driving-evaluation-window 2 3`，记录换道决策、请求、物理事件、单前车超车机动与逐步安全和路线证据。两个数分别为换道前后的速度统计窗口，单位为秒。结果写入 `<output>/driving/episode-*/`。 [数据字典与归因口径](docs/sumo_environment_specification.md#j2-驾驶行为评价)
+
+离线反事实入口为 `python -B -m src.j2_counterfactual --cases <案例.json> --sumo-binary <SUMO 1.18.0> --output <新目录>`。从已记录动作重放至指定决策，比较一次横向意图与零意图，并保存 5、10、15、20、30 s 的收益与有效性。 [配对协议与字段](docs/sumo_environment_specification.md#j2-离线反事实配对)
+
+A/B 确定性评估可使用 `python -B -m src.j2_effectiveness_evaluate`，沿用现有评估参数，在回合结束后输出任务、安全、效率、有效换道四项统计。使用 `python -B -m src.j2_lane_effectiveness --pairs <配对目录> --episodes <驾驶日志目录> --output <新目录> --sweep` 可离线复评现有档案。 [判定规则和分母](docs/sumo_environment_specification.md#j2-有效换道判定)
+
+J2 任务时限为 2,500 个有效控制步。任务超时计为驾驶失败，保留 −400 任务惩罚并关闭 bootstrap。外部训练预算截断保留下一真实快照并继续 bootstrap。实验奖励 `--reward-version j2_reward_speed_stalled_v1 --gamma 0.99` 在任务奖励上加入按活动步计算的饱和速度项，启用 `Stalled` 终止。 [速度与 Stalled 口径](docs/sumo_environment_specification.md#j2-速度奖励与-stalled-实验)
 
 完整续训文件 `resume-latest.pt` 只在真实回合结束、Replay 和优化器结算完成后保存，并保留 `resume-previous.pt`。`train --resume <文件> --steps <累计预算>` 或 `--additional-steps <追加步数>` 使用新的输出目录，日志保持全局编号。`--pause-after-episode <回合编号>` 可在指定真实回合边界保存后退出。`checkpoint.pt` 和 `step-*.pt` 为评估权重，亦可通过 `--init-weights` 开始新的训练状态。 [终止与续训规范](docs/sumo_environment_specification.md#j2-任务终止与回合边界续训)
 

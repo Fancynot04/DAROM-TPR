@@ -16,8 +16,10 @@ TERMINATION_VERSION = "j2_task_timeout_terminal_v2"
 
 
 class J2LearningEnv(J2CommonEnv):
-    def __init__(self, config, binary, work_dir, *, route_sha256=None, max_active_steps=2500):
-        super().__init__(config, binary, work_dir, route_sha256=route_sha256, reward_config=MASACRewardConfig())
+    def __init__(self, config, binary, work_dir, *, route_sha256=None, max_active_steps=2500,
+                 driving_evaluation=None):
+        super().__init__(config, binary, work_dir, route_sha256=route_sha256, reward_config=MASACRewardConfig(),
+                         driving_evaluation=driving_evaluation)
         if max_active_steps < 1:
             raise ValueError("J2 task time limit must be positive")
         self.max_active_steps = max_active_steps

@@ -14,6 +14,7 @@ import traci
 
 from src.experiment_tracking import sha256
 from .control import LaneChangeRequest
+from .j2_driving_evaluation import DrivingRecorder
 from .j2_observation import (
     ACTOR_DIM, CRITIC_DIM, J2_ASYNC_OBS_V1, J2ObservationSnapshot,
     observation_schema, remaining_d3_entry_distance,
@@ -152,7 +153,7 @@ class J2CommonEnv(EmpiricalSingleEgoEnv):
     """Shared A/B execution protocol, available independently of any Actor."""
 
     def __init__(self, config, binary, work_dir, *, route_sha256=None,
-                 observation_version=J2_ASYNC_OBS_V1, reward_config=None):
+                 observation_version=J2_ASYNC_OBS_V1, reward_config=None, driving_evaluation=None):
         if observation_version not in (J2_ASYNC_OBS_V1, "legacy"):
             raise ValueError(f"Unsupported J2 observation version: {observation_version}")
         self.j2_world = J2CommonWorld(config, binary, work_dir, route_sha256)
@@ -160,6 +161,7 @@ class J2CommonEnv(EmpiricalSingleEgoEnv):
                          lateral_decision_interval_steps=5, decision_intent_history=True,
                          lane_change_request=LaneChangeRequest("uniform", 4.0), reward_config=reward_config)
         self.observation_version = observation_version
+        self.driving_evaluation = driving_evaluation
         self._observation_snapshot = None
         if observation_version == J2_ASYNC_OBS_V1:
             self.target_exit_dim = 0
@@ -220,14 +222,28 @@ class J2CommonEnv(EmpiricalSingleEgoEnv):
             if self.observation_version == J2_ASYNC_OBS_V1:
                 self.j2_world.runtime.update(observation_schema=observation_schema(),
                                              actor_observation_dim=ACTOR_DIM, critic_observation_dim=CRITIC_DIM)
+            if self.driving_evaluation is not None:
+                self._driving_recorder = DrivingRecorder(self.driving_evaluation, self)
             return result
         except Exception:
             self.close()
             raise
 
+    def step(self, actions):
+        result = super().step(actions)
+        if self._driving_recorder is not None:
+            _, _, terminated, truncated, info = result
+            self._driving_recorder.record(self, info["ego"], terminated["ego"] or truncated["ego"])
+        return result
+
     def close(self):
-        self._observation_snapshot = None
-        super().close()
+        recorder, self._driving_recorder = self._driving_recorder, None
+        try:
+            if recorder is not None:
+                recorder.finish("external_cutoff")
+        finally:
+            self._observation_snapshot = None
+            super().close()
 
 
 def add_j2_rollout_arguments(parser):
