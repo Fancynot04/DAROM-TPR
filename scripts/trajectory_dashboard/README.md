@@ -1,4 +1,4 @@
-# 双 Ego 轨迹诊断
+# DAROM-TPR 轨迹诊断
 
 读取同一次已发布评估的 `eval_trajectory.jsonl.gz` 和 `summary.json`。可换用其他 checkpoint，只需提供对应的一对文件。本工具使用 Streamlit 和 Plotly，可在独立的分析环境运行。本次验证使用 Python 3.12、Streamlit 1.67.0 和 Plotly 7.1.0。
 
@@ -16,6 +16,10 @@ python -m pip install streamlit==1.67.0 plotly==7.1.0
 `~/Experiments/darom` 的评估和 `~/Library/Caches/darom-trajectories` 的已下载批次。
 侧栏的「刷新远程列表」读取 4090-2 上 `~/.local/share/darom-trajectories` 的清单。
 选中远程批次后点击「下载轨迹」，SHA-256 校验成功后可离线打开。SSH 密码提示出现在启动终端。
+
+J2 单 Ego 可以从已完成的评估目录导入。从项目根运行 `python -m src.j2_dashboard_export <评估目录> > dashboard.tar`，
+解包后将三个文件放入实验档案的 `evidence/evaluations/step_<步数>/<批次>/`。导入器按步核对原始控制日志和驾驶帧，
+面板可按评估 seed 查看单 Ego 的车道、速度和奖励。J2 距离轴采用原始轨迹中的 D3 入口剩余距离。
 
 切换到「并排对照」，左右分别选实验、训练检查点和评估批次。共用一个 Ego、车道横轴口径
 和双方都有的评估 seed。左右各自保留回合步游标，可查看长度不同的回合各自的终止步。

@@ -15,7 +15,9 @@ from pathlib import Path
 
 EGO_IDS = ("ego_1", "ego_2")
 TRACE_FORMAT = "dual-ego-eval-jsonl-gzip-v1"
-CACHE_VERSION = 1
+J2_TRACE_FORMAT = "j2-single-ego-eval-jsonl-gzip-v1"
+AGENTS_BY_FORMAT = {TRACE_FORMAT: EGO_IDS, J2_TRACE_FORMAT: ("ego",)}
+CACHE_VERSION = 2
 DEFAULT_CACHE = Path(__file__).resolve().parents[2] / "tmp/ai/trajectory-dashboard/index"
 
 
@@ -61,14 +63,14 @@ def _read_episodes(trace):
         yield seed, rows
 
 
-def _validate_episode(seed, rows, expected):
+def _validate_episode(seed, rows, expected, agent_ids):
     if len(rows) != expected["global_steps"]:
         raise ValueError(f"Seed {seed}: incorrect number of steps")
     team_rewards = [row["team_reward"] for row in rows]
     if sum(value != 0 for value in team_rewards) > 1:
         raise ValueError(f"Seed {seed}: multiple team reward payments")
     _verify_total(math.fsum(team_rewards), expected["team_reward"], f"Seed {seed}, team")
-    for ego in EGO_IDS:
+    for ego in agent_ids:
         observations = [row["egos"][ego] for row in rows]
         terminal = [obj["terminal"] for obj in observations if obj["terminal"] is not None]
         if terminal != [expected["outcomes"][ego]]:
@@ -112,15 +114,16 @@ def build_index(trace, summary=None, cache_dir=DEFAULT_CACHE):
     summary_bytes = summary.read_bytes()
     report = json.loads(summary_bytes)
     descriptor = report["trajectory"]
-    if not descriptor or descriptor["format"] != TRACE_FORMAT:
-        raise ValueError(f"Expected trajectory format {TRACE_FORMAT}")
+    if not descriptor or descriptor["format"] not in AGENTS_BY_FORMAT:
+        raise ValueError("Unsupported evaluation trajectory format")
+    agent_ids = AGENTS_BY_FORMAT[descriptor["format"]]
     trace_stat = trace.stat()
     trace_hash = file_sha256(trace)
     if trace_hash != descriptor["sha256"]:
         raise ValueError("Trajectory SHA-256 does not match summary.json")
     evaluation = report["environment"]
-    if tuple(evaluation["agent_ids"]) != EGO_IDS:
-        raise ValueError("Summary does not contain the expected two Ego IDs")
+    if tuple(evaluation["agent_ids"]) != agent_ids:
+        raise ValueError("Summary Ego IDs do not match the trajectory format")
     dt, gamma = evaluation["step_length_s"], report["trainer_config"]["gamma"]
     if not (math.isfinite(dt) and dt > 0 and math.isfinite(gamma) and 0 < gamma <= 1):
         raise ValueError("Invalid SUMO time step or discount factor")
@@ -145,7 +148,7 @@ def build_index(trace, summary=None, cache_dir=DEFAULT_CACHE):
             for index, (seed, rows) in enumerate(_read_episodes(trace)):
                 if index >= len(records) or seed != seeds[index]:
                     raise ValueError(f"Unexpected trajectory seed {seed}")
-                _validate_episode(seed, rows, records[index])
+                _validate_episode(seed, rows, records[index], agent_ids)
                 observed_seeds.append(seed)
                 step_count += len(rows)
                 payload = gzip.compress(json.dumps(rows, separators=(",", ":")).encode(), compresslevel=3)
@@ -160,6 +163,8 @@ def build_index(trace, summary=None, cache_dir=DEFAULT_CACHE):
                 "step_records": step_count, "step_length_s": dt, "gamma": gamma,
                 "shared_actor": report.get("training_config", {}).get("shared_actor"),
                 "training_seed": report.get("training_seed"),
+                "agent_ids": agent_ids,
+                "variant": report.get("variant"),
                 "episodes": [{"seed": row["seed"], "outcomes": row["outcomes"],
                               "steps": row["global_steps"]} for row in records],
             }

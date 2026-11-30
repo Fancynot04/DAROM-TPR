@@ -50,7 +50,7 @@ def _layout(fig, height, revision):
     return fig
 
 
-def lane_figure(points, selected, x_key, revision):
+def lane_figure(points, selected, x_key, revision, *, single_ego=False):
     fig = go.Figure()
     shown = set()
     annotations = set()
@@ -97,7 +97,8 @@ def lane_figure(points, selected, x_key, revision):
             text=[_lane_change_hover(p) for p in changes], hovertemplate="%{text}<extra></extra>",
             hoverlabel=dict(bgcolor="white", bordercolor="#203349", font=dict(color="#203349")),
         ))
-    fig.update_xaxes(title_text="距任务终点剩余距离 (m)" if x_key == "remaining" else "累计已观测 XY 位移 (m)",
+    remaining_label = "距 D3 入口 (m)" if single_ego else "距任务终点剩余距离 (m)"
+    fig.update_xaxes(title_text=remaining_label if x_key == "remaining" else "累计已观测 XY 位移 (m)",
                      autorange="reversed" if x_key == "remaining" else True)
     fig.update_yaxes(title_text="SUMO 车道编号", dtick=1)
     return _layout(fig, 365, revision)
@@ -163,9 +164,12 @@ def telemetry_figure(points, selected, revision):
     return _layout(fig, 630, revision)
 
 
-def reward_figure(points, selected, terms, gamma, revision):
-    fig = make_subplots(rows=3, cols=1, shared_xaxes=True, row_heights=[.43, .34, .23],
-                        vertical_spacing=.13, subplot_titles=("单步奖励分项", "个人累计回报", "双车团队奖励"))
+def reward_figure(points, selected, terms, gamma, revision, *, show_team=True):
+    titles = ("单步奖励分项", "个人累计回报")
+    if show_team:
+        titles += ("双车团队奖励",)
+    fig = make_subplots(rows=len(titles), cols=1, shared_xaxes=True, vertical_spacing=.13,
+                        row_heights=[.43, .34, .23] if show_team else [.57, .43], subplot_titles=titles)
     cum = cumulative_rewards(points, gamma)
     paid = [p for p, _ in cum]
     for term in terms:
@@ -185,16 +189,16 @@ def reward_figure(points, selected, terms, gamma, revision):
             name="终止奖励", visible="legendonly",
             mode="markers", marker=dict(size=11, color=TERMINAL, symbol="diamond"),
         ), row=2, col=1)
-    _line(fig, points, 3, "clock", "team_reward", "团队单步奖励（未折扣）", "#16806D",
-          shape="hv", visible="legendonly")
-    paid_team = [p for p in points if p["team_reward"]]
-    if paid_team:
-        fig.add_trace(go.Scatter(x=[p["clock"] for p in paid_team], y=[p["team_reward"] for p in paid_team],
-                                 mode="markers", name="团队实发", visible="legendonly",
-                                 marker=dict(color="#16806D", size=9)),
-                      row=3, col=1)
+    if show_team:
+        _line(fig, points, 3, "clock", "team_reward", "团队单步奖励（未折扣）", "#16806D",
+              shape="hv", visible="legendonly")
+        paid_team = [p for p in points if p["team_reward"]]
+        if paid_team:
+            fig.add_trace(go.Scatter(x=[p["clock"] for p in paid_team], y=[p["team_reward"] for p in paid_team],
+                                     mode="markers", name="团队实发", visible="legendonly",
+                                     marker=dict(color="#16806D", size=9)), row=3, col=1)
     _add_cursor(fig, selected, points)
-    fig.update_xaxes(title_text="SUMO 仿真时间 (s)", row=3, col=1)
+    fig.update_xaxes(title_text="SUMO 仿真时间 (s)", row=len(titles), col=1)
     _layout(fig, 620, revision)
     # Anchor the wrapped legend above the first subplot and let Plotly reserve its margin.
     fig.update_layout(legend=dict(y=1.115, yanchor="bottom", maxheight=115))

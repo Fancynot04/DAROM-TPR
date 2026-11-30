@@ -10,7 +10,7 @@ import streamlit as st
 from scripts.trajectory_dashboard import catalog
 from scripts.trajectory_dashboard.figures import TERMS, lane_figure, reward_figure, telemetry_figure
 from scripts.trajectory_dashboard.series import cursor_point, episode_series
-from scripts.trajectory_dashboard.trace import EGO_IDS, argument_parser, build_index, published_evaluations
+from scripts.trajectory_dashboard.trace import argument_parser, build_index, published_evaluations
 
 
 reward_legend_state = st.components.v2.component(
@@ -68,13 +68,13 @@ def shown(value, digits=2):
     return f"{value:.{digits}f}" if isinstance(value, float) else str(value)
 
 
-def show_selected(point):
+def show_selected(point, goal_label):
     a, b, c, d = st.columns(4)
     a.metric("SUMO 时间 (s)", shown(point["cursor_time"]))
     road = point["road"] or "—"
     b.metric("道路 · 车道", f"{road} · {shown(point['lane'])}")
     c.metric("当步个人回报", shown(point["reward"] if point["acted"] or point["terminal"] else None, 4))
-    d.metric("距任务终点 (m)", shown(point["remaining"]))
+    d.metric(f"距{goal_label} (m)", shown(point["remaining"]))
     if point["terminal"]:
         timing = "步末" if point["acted"] else "步首，未执行动作"
         st.caption(f"终止 {point['terminal']} · {timing} · 任务奖励 {shown(point['components'].get('task'))}")
@@ -175,20 +175,28 @@ def load_choice(args, choice, panel):
 def describe(archive):
     meta = archive.metadata
     episodes = meta["episodes"]
-    both_arrived = sum(all(ep["outcomes"][ego] == "Arrived" for ego in EGO_IDS) for ep in episodes)
+    agent_ids = meta["agent_ids"]
+    arrived = sum(all(ep["outcomes"][ego] == "Arrived" for ego in agent_ids) for ep in episodes)
+    arrival_label = "D3 到达" if len(agent_ids) == 1 else "双车均到达"
     mode = "共享 Actor · " if meta.get("shared_actor") else ""
+    if meta.get("variant"):
+        mode = f"组别 {meta['variant']} · {mode}"
     seed_label = f"训练 Seed {meta['training_seed']} · " if meta.get("training_seed") is not None else ""
     st.caption(
-        f"{mode}{seed_label}Checkpoint {meta['checkpoint']:,} 步 · 双车均到达 {both_arrived}/{len(episodes)} · "
+        f"{mode}{seed_label}Checkpoint {meta['checkpoint']:,} 步 · {arrival_label} {arrived}/{len(episodes)} · "
         f"{meta['step_records']:,} 条步记录 · Δt {meta['step_length_s']:g} s"
     )
 
 
 
+def ego_label(ego):
+    return {"ego": "Ego", "ego_1": "Ego 1", "ego_2": "Ego 2"}[ego]
+
+
 def trajectory(archive, seed, ego, panel):
     meta = archive.metadata
     ep = next(ep for ep in meta["episodes"] if ep["seed"] == seed)
-    st.caption(f"Ego 1 · {ep['outcomes']['ego_1']}　　Ego 2 · {ep['outcomes']['ego_2']}")
+    st.caption("　　".join(f"{ego_label(agent)} · {ep['outcomes'][agent]}" for agent in meta["agent_ids"]))
     points = load_series(archive, seed, ego)
     cursor, timing = st.columns([4, 1])
     if len(points) > 1:
@@ -203,13 +211,15 @@ def draw_charts(archive, seed, ego, x_key, panel):
     meta = archive.metadata
     points, step, at = trajectory(archive, seed, ego, panel)
     selected = cursor_point(points[step - 1], at == "步首")
-    show_selected(selected)
+    single_ego = len(meta["agent_ids"]) == 1
+    show_selected(selected, "D3 入口" if single_ego else "任务终点")
 
     revision = f"{meta['trace_sha256']}-{seed}-{ego}"
     st.subheader("车道—距离轨迹")
     st.caption("累计位移由每步可用的首末 XY 估算。连接区单独标注，末步缺少坐标时只显示实测位置。"
                " 悬停菱形变道节点可查看当步个人奖励，数值最高的一项标绿。")
-    st.plotly_chart(lane_figure(points, selected, x_key, revision + x_key), width="stretch", key=f"{panel}-lane")
+    st.plotly_chart(lane_figure(points, selected, x_key, revision + x_key, single_ego=single_ego),
+                    width="stretch", key=f"{panel}-lane")
 
     st.subheader("速度与动作时序")
     st.caption("提交方向 −1 朝较小车道编号，+1 朝较大车道编号。稳定完成和中断使用事件记录。")
@@ -239,7 +249,7 @@ def draw_charts(archive, seed, ego, x_key, panel):
         if view != previous_view:
             visibility = remembered
             st.session_state[f"{panel}-reward_chart_view"] = (view, visibility)
-        fig = reward_figure(points, selected, plotted_terms, gamma, revision)
+        fig = reward_figure(points, selected, plotted_terms, gamma, revision, show_team=not single_ego)
         for trace in fig.data:
             trace.visible = visibility.get(trace.meta or trace.name, trace.visible)
         chart.plotly_chart(fig, width="stretch", key=f"{panel}-reward")
@@ -253,16 +263,17 @@ def single_view(args, entries):
         return
     describe(archive)
     a, b, c, d = st.columns([1, 1.3, 1.4, 1.7])
-    ego = a.selectbox("Ego", EGO_IDS, format_func=lambda e: "Ego 1" if e == "ego_1" else "Ego 2")
+    ego = a.selectbox("Ego", archive.metadata["agent_ids"], format_func=ego_label)
     outcomes = sorted({ep["outcomes"][ego] for ep in archive.metadata["episodes"]})
     outcome = b.selectbox("所选 Ego 的结局", ["全部", *outcomes])
     seeds = [ep["seed"] for ep in archive.metadata["episodes"] if outcome in ("全部", ep["outcomes"][ego])]
     preferred = st.session_state.get("current_seed", 200002)
     default = seeds.index(preferred) if preferred in seeds else 0
-    seed = c.selectbox("评估 Seed", seeds, index=default, key=f"seed-{ego}-{outcome}")
+    seed = c.selectbox("评估 Seed", seeds, index=default, key=f"seed-{archive.metadata['trace_sha256']}-{ego}-{outcome}")
     st.session_state["current_seed"] = seed
-    x_mode = d.selectbox("车道图横轴", ["累计已观测 XY 位移", "距任务终点剩余距离"])
-    x_key = "remaining" if x_mode == "距任务终点剩余距离" else "distance"
+    remaining_label = "距 D3 入口" if ego == "ego" else "距任务终点剩余距离"
+    x_mode = d.selectbox("车道图横轴", ["累计已观测 XY 位移", remaining_label])
+    x_key = "remaining" if x_mode == remaining_label else "distance"
 
     draw_charts(archive, seed, ego, x_key, "single")
 
@@ -283,6 +294,10 @@ def comparison(args, entries):
         right_archive = load_choice(args, right_choice, "right")
     if left_archive is None or right_archive is None:
         return
+    shared_egos = sorted(set(left_archive.metadata["agent_ids"]) & set(right_archive.metadata["agent_ids"]))
+    if not shared_egos:
+        st.warning("请选择 Ego 配置相同的两个评估批次。")
+        return
     shared_seeds = sorted({ep["seed"] for ep in left_archive.metadata["episodes"]}
                           & {ep["seed"] for ep in right_archive.metadata["episodes"]})
     if not shared_seeds:
@@ -293,9 +308,10 @@ def comparison(args, entries):
     index = shared_seeds.index(previous) if previous in shared_seeds else 0
     seed = seed_column.selectbox("共同评估 Seed", shared_seeds, index=index, key="compare-seed")
     st.session_state["comparison_seed"] = seed
-    ego = ego_column.selectbox("共同 Ego", EGO_IDS, format_func=lambda e: "Ego 1" if e == "ego_1" else "Ego 2")
-    x_mode = axis_column.selectbox("共同车道图横轴", ["累计已观测 XY 位移", "距任务终点剩余距离"])
-    x_key = "remaining" if x_mode == "距任务终点剩余距离" else "distance"
+    ego = ego_column.selectbox("共同 Ego", shared_egos, format_func=ego_label)
+    remaining_label = "距 D3 入口" if ego == "ego" else "距任务终点剩余距离"
+    x_mode = axis_column.selectbox("共同车道图横轴", ["累计已观测 XY 位移", remaining_label])
+    x_key = "remaining" if x_mode == remaining_label else "distance"
     left_charts, right_charts = st.columns(2, gap="large")
     for column, archive, panel in ((left_charts, left_archive, "left"), (right_charts, right_archive, "right")):
         with column:
