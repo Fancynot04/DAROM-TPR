@@ -32,6 +32,8 @@ R0 通过 `--reward-version j2_reward_r0_v1 --time-cost-per-second <每秒成本
 
 `--reward-version j2_reward_nonlinear_v1 --gamma 0.99` 选择独立候选，采用平方速度奖励和 D3 入口前 400 m 的 Tanh 路线准备奖励。 [候选奖励与距离口径](docs/sumo_environment_specification.md#j2-非线性候选奖励)
 
+`--reward-version j2_reward_implicit_v2` 选择极简隐式奖励。每个 0.1 s 动作步根据动作前物理车道，以 E77 末端为距离零点计算未完成换道惩罚，并叠加平方速度奖励和前车 TTC 惩罚。逐步日志的 `implicit_reward_state` 记录距离、拓扑需求、权重及前后车采样，`reward_components` 中的 `reward_total` 为五项之和。回合日志的 `implicit_driving_metrics` 记录首次有效汇入（含 J104 自然合流）、E77 入口状态、最后一次保持至回合结束的出口准备起点、同路段车道归属变化及安全指标。
+
 独立入口为 `python -B -m src.j2_training`，子命令为 `train` 和 `evaluate`。训练需要指定 `--variant A` 或 `--variant B`、`--steps`、冻结场景 `--config`、官方 SUMO 1.18.0 的 `--sumo-binary` 和新的 `--output` 目录。归档场景同时需要 `--route-sha256`。评估使用同样的场景参数和 `--checkpoint`，取对应 Actor 的确定性动作。输出包含逐步执行日志、训练更新日志、回合指标与 checkpoint。 [训练入口源码](src/j2_training.py)
 
 模型训练种子 `--seed` 默认是 42。每个训练回合的 SUMO 种子为模型训练种子加从 0 开始的回合索引，默认依次为 42、43、44……。训练复用指定的交通路线与出发计划文件，评估继续使用各自场景配置中的 SUMO 种子。

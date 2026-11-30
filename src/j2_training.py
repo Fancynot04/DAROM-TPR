@@ -26,6 +26,7 @@ from src.j2_checkpoint import (
 from src.j2_historical_reward import (
     HISTORICAL_REWARD_PARAMETERS, HISTORICAL_REWARD_VERSION, J2HistoricalRewardEnv,
 )
+from src.j2_implicit_reward import IMPLICIT_REWARD_PARAMETERS, IMPLICIT_REWARD_VERSION, J2ImplicitRewardEnv
 from src.j2_nonlinear_reward import (
     NONLINEAR_REWARD_PARAMETERS, NONLINEAR_REWARD_VERSION, J2NonlinearRewardEnv,
 )
@@ -123,6 +124,8 @@ class EpisodeLog:
                 "time": frame.observation.simulation_time, "lateral_mask": frame.lateral_mask,
                 "raw_action": step.raw_action.tolist(), "effective_action": step.action.tolist() if step.advanced else None,
                 "reward": step.reward, "terminal_reason": self.reason, "pre_step_terminal": not step.advanced,
+                **({"implicit_reward_state": step.info["implicit_reward_state"]}
+                   if "implicit_reward_state" in step.info else {}),
                 "intent": intent, "control": step.info["evaluation_metrics"],
                 **({"reward_events": step.info["reward_events"]} if "reward_events" in step.info else {}),
                 **({"stalled": step.info["stalled_shadow"]} if "stalled_shadow" in step.info else {}),
@@ -132,6 +135,8 @@ class EpisodeLog:
         reward_summary = env.reward_summary()
         return {"episode": episode, "control_step": global_step, "episode_steps": self.steps,
                 "episode_reward": self.reward, "reward_components": reward_summary["reward_components"]["ego"],
+                **({"implicit_driving_metrics": reward_summary["implicit_driving_metrics"]}
+                   if "implicit_driving_metrics" in reward_summary else {}),
                 "team_reward": reward_summary["team_reward"],
                 "terminal_reason": self.reason or "Budget Cutoff", "pre_step_terminals": self.pre_step_terminal,
                 "lateral_decisions": self.lateral_steps, "duration_s": self.steps * .1,
@@ -155,6 +160,8 @@ def _make_env(args, *, driving_evaluation=None, allow_sumo_seed_override=False):
         env_type = J2R0Env
     elif getattr(args, "reward_version", None) == HISTORICAL_REWARD_VERSION:
         env_type = J2HistoricalRewardEnv
+    elif getattr(args, "reward_version", None) == IMPLICIT_REWARD_VERSION:
+        env_type = J2ImplicitRewardEnv
     elif getattr(args, "reward_version", None) == NONLINEAR_REWARD_VERSION:
         env_type = J2NonlinearRewardEnv
     elif getattr(args, "reward_version", None) == SPEED_STALLED_VERSION:
@@ -179,13 +186,16 @@ def _resolve_reward(args, checkpoint=None):
             raise ValueError("Fresh R0 requires --time-cost-per-second")
         args.r0_parameters = R0Parameters(cost)
     elif version in (REWARD_VERSION, SPEED_STALLED_VERSION, HISTORICAL_REWARD_VERSION,
-                     NONLINEAR_REWARD_VERSION) and cost is None:
+                     NONLINEAR_REWARD_VERSION, IMPLICIT_REWARD_VERSION) and cost is None:
         if (version == saved.get("reward_version") == HISTORICAL_REWARD_VERSION
                 and saved.get("reward_parameters") != HISTORICAL_REWARD_PARAMETERS):
             raise ValueError("Incompatible historical J2 reward parameters")
         if (version == saved.get("reward_version") == NONLINEAR_REWARD_VERSION
                 and saved.get("reward_parameters") != NONLINEAR_REWARD_PARAMETERS):
             raise ValueError("Incompatible nonlinear J2 reward parameters")
+        if (version == saved.get("reward_version") == IMPLICIT_REWARD_VERSION
+                and saved.get("reward_parameters") != IMPLICIT_REWARD_PARAMETERS):
+            raise ValueError("Incompatible implicit J2 reward parameters")
         args.r0_parameters = None
     else:
         raise ValueError("Time cost is only supported with the R0 reward version")
@@ -470,7 +480,8 @@ def main():
             command.add_argument(f"--{option}", type=Path, required=True)
         command.add_argument("--route-sha256")
         command.add_argument("--reward-version", choices=(REWARD_VERSION, R0_VERSION, SPEED_STALLED_VERSION,
-                                                          HISTORICAL_REWARD_VERSION, NONLINEAR_REWARD_VERSION))
+                                                          HISTORICAL_REWARD_VERSION, NONLINEAR_REWARD_VERSION,
+                                                          IMPLICIT_REWARD_VERSION))
         command.add_argument("--time-cost-per-second", type=float)
         command.add_argument("--device")
         command.add_argument("--torch-threads", type=int, help="Limit PyTorch intra-op CPU threads for this process")

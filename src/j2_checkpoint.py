@@ -18,6 +18,7 @@ from src.envs.j2_learning import REWARD_VERSION, TERMINATION_VERSION
 from src.envs.j2_observation import observation_schema
 from src.experiment_tracking import atomic_write, runtime_versions, sha256
 from src.j2_historical_reward import HISTORICAL_ENTRY_HASHES, HISTORICAL_REWARD_VERSION
+from src.j2_implicit_reward import IMPLICIT_REWARD_VERSION
 from src.j2_nonlinear_reward import NONLINEAR_COMPATIBLE_HASHES, NONLINEAR_REWARD_VERSION
 from src.j2_r0 import LEGACY_ENTRY_PREDECESSORS, POST_R0_ENTRY_HASHES, R0_VERSION
 from src.j2_speed_stalled import SPEED_STALLED_ENTRY_HASHES, SPEED_STALLED_VERSION
@@ -81,10 +82,13 @@ def training_contract(trainer, env, seed, checkpoint_every, device, *, replay_fi
     hashes = source_hashes()
     reward_source = {R0_VERSION: "j2_r0.py", SPEED_STALLED_VERSION: "j2_speed_stalled.py",
                      HISTORICAL_REWARD_VERSION: "j2_historical_reward.py",
+                     IMPLICIT_REWARD_VERSION: "j2_implicit_reward.py",
                      NONLINEAR_REWARD_VERSION: "j2_nonlinear_reward.py"}.get(reward_version)
     if reward_source:
         hashes[f"src/{reward_source}"] = sha256(Path(__file__).with_name(reward_source))
-    if reward_version == NONLINEAR_REWARD_VERSION:
+    if reward_version == IMPLICIT_REWARD_VERSION:
+        hashes["src/j2_nonlinear_reward.py"] = sha256(Path(__file__).with_name("j2_nonlinear_reward.py"))
+    if reward_version in (NONLINEAR_REWARD_VERSION, IMPLICIT_REWARD_VERSION):
         hashes["src/j2_historical_reward.py"] = sha256(Path(__file__).with_name("j2_historical_reward.py"))
     return {**model_contract(trainer.actor.variant), "sac": asdict(trainer.config), "train_seed": seed,
             "reward_version": reward_version, "reward_config": asdict(tracker.config),
@@ -150,6 +154,12 @@ def validate_resume(state, contract):
     version = contract["reward_version"]
     if "source_hashes" in missing and state.get("reward_version") == version:
         hashes = contract["source_hashes"]
+        if version != IMPLICIT_REWARD_VERSION:
+            from src.j2_implicit_reward import ENTRY_HASHES, PREVIOUS_ENTRY_HASHES
+            if all(hashes.get(key) == value for key, value in ENTRY_HASHES.items()):
+                previous = {**hashes, **PREVIOUS_ENTRY_HASHES}
+                if state["contract"].get("source_hashes") == previous:
+                    missing.remove("source_hashes")
         baseline = None
         if all(hashes.get(key) == value for key, value in HISTORICAL_ENTRY_HASHES.items()):
             baseline = hashes
