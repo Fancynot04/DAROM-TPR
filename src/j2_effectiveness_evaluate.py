@@ -11,7 +11,7 @@ from src.envs.j2_learning import J2Collector
 from src.j2_checkpoint import read_checkpoint
 from src.j2_lane_effectiveness import evaluate_archives, write
 from src.j2_training import (
-    EpisodeLog, _append_json, _make_env, _policy_from_checkpoint, _resolve_reward, policy_action,
+    EpisodeLog, evaluation_record, _append_json, _make_env, _policy_from_checkpoint, _resolve_reward, policy_action,
 )
 
 
@@ -43,6 +43,7 @@ def run(args):
     log = EpisodeLog()
     steps = 0
     try:
+        record = evaluation_record(args, checkpoint, env)
         collector.reset()
         env._driving_recorder = EffectivenessRecorder(env.driving_evaluation, env)
         with (args.output / "steps.jsonl").open("w", encoding="utf-8") as stream:
@@ -53,15 +54,18 @@ def run(args):
                 _append_json(stream, log.record(result, frame, 1, steps))
                 if result.done:
                     break
-        summary = dict(variant=actor.variant, checkpoint=str(args.checkpoint.resolve()), progress=progress,
+        summary = dict(**record, variant=actor.variant, checkpoint=str(args.checkpoint.resolve()), progress=progress,
                        runtime=env.j2_world.runtime, **log.summary(env, 1, steps))
         if hasattr(env, "reward_parameters"):
             summary["sac"] = checkpoint.get("sac")
         write(args.output / "summary.json", summary)
     finally:
         env.close()
-    evaluate_archives(args.output / "effectiveness", episode_roots=(args.output / "driving",))
+    metrics = evaluate_archives(args.output / "effectiveness", episode_roots=(args.output / "driving",))
     print(f"J2 {actor.variant} effectiveness | {summary['terminal_reason']} | steps={steps}", flush=True)
+
+
+    return summary, metrics
 
 
 def main():
@@ -69,6 +73,7 @@ def main():
     for option in ("config", "sumo-binary", "checkpoint", "output"):
         parser.add_argument(f"--{option}", type=Path, required=True)
     parser.add_argument("--route-sha256")
+    parser.add_argument("--source-manifest", type=Path)
     parser.add_argument("--variant", choices=("A", "B"))
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--torch-threads", type=int)

@@ -8,7 +8,7 @@ from src.evaluation_metrics import aggregate, joint_record, lane_end_arrival_fie
 from src.evaluation_trajectory import TRAJECTORY_FILENAME
 from src.experiment_tracking import atomic_write, atomic_json, sha256
 
-from src.agents.replay_buffer import JointReplayBuffer
+ARCHIVED_AGENT_IDS = ("ego_1", "ego_2")
 
 EVALUATION_PROTOCOL_VERSION = 4
 
@@ -17,7 +17,7 @@ def episode_rows(records):
     rows = []
     for record in records:
         row = {key: record[key] for key in ('seed', 'global_steps', 'agent_steps_sum')}
-        for ego in JointReplayBuffer.AGENT_IDS:
+        for ego in ARCHIVED_AGENT_IDS:
             row.update({
                 f"{ego}_{key}": value
                 for key, value in record["per_agent"][ego].items()
@@ -86,7 +86,7 @@ def validate_results(path):
     for key in ('global_steps', 'agent_steps_sum'):
         if key in summary and sum(r[key] for r in records) != summary[key]:
             raise ValueError('Global/agent step aggregate mismatch')
-    for ego in JointReplayBuffer.AGENT_IDS:
+    for ego in ARCHIVED_AGENT_IDS:
         if aggregate([r['per_agent'][ego] for r in records], include_stalled=include_stalled) != summary['per_agent'][ego]:
             raise ValueError('Per-agent aggregate mismatch')
     if aggregate([r['joint'] for r in records], include_stalled=include_stalled) != summary['joint']:

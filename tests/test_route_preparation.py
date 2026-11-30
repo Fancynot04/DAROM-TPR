@@ -4,11 +4,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-import torch
 from traci.exceptions import TraCIException
 
-from src.agents.masac import MultiAgentGaussianActor
-from src.envs.multi_ego_env import MultiEgoEnv
+from src.envs.episode import DrivingEpisode
+from src.envs.sumo_world import SumoWorld
 from src.envs.route_lane_plan import RouteLaneNetwork
 from src.envs.route_preparation import (
     DEFAULT_LINEAR_PREPARATION_SETTINGS, DEFAULT_REFERENCE_STEP_M, DEFAULT_ROUTE_PREPARATION_STAGES,
@@ -18,9 +17,13 @@ from src.envs.route_preparation import (
     RoutePreparation,
 )
 from src.evaluation_trajectory import EvaluationTrajectory
-from src.experiment_tracking import sha256
 from src.rewards.masac import LaneChange, MASACRewardConfig, MASACRewards
-from train_masac import AGENT_IDS, initialize_actor_weights
+class RouteFixtureEnv(DrivingEpisode):
+    def make_world(self, seed):
+        return SumoWorld(route_file=self.route_file, seed=seed)
+
+
+AGENT_IDS = RouteFixtureEnv.AGENTS
 
 
 NETWORK = Path(__file__).resolve().parents[1] / 'sumo_new/Antwerp.net.xml'
@@ -36,13 +39,13 @@ def setup(route=O3_D3, *, exit_weight=0.002):
     network = RouteLaneNetwork(NETWORK)
     tracker = RoutePreparation(settings(exit_weight))
     tracker.reset(AGENT_IDS)
-    tracker.configure('ego_1', network, network.plan(route, 'passenger'))
+    tracker.configure('ego', network, network.plan(route, 'passenger'))
     return tracker
 
 
 def test_stage_local_demand_urgency_and_normalization():
     tracker = setup(exit_weight=0.005)
-    phases = tracker.ego_phases['ego_1']
+    phases = tracker.ego_phases['ego']
     assert set(phases) == {2, 3}
     assert phases[2].demand == dict(enumerate(range(5)))
     assert phases[3].demand == dict(enumerate(range(6)))
@@ -76,9 +79,9 @@ def test_default_zones_cover_both_weaving_connectors_and_full_edges():
     def record(zone_tracker, index, road, lane, position):
         state.index, state.road, state.lane, state.position = index, road, lane, position
         state.lane_id = f'{road}_{lane}'
-        sample = zone_tracker.before_step(conn, 'ego_1', plan.position(vehicle, 'ego_1'), None)
-        penalty = zone_tracker.after_step(conn, 'ego_1', sample, True, None) if sample is not None else 0.0
-        return sample, penalty, zone_tracker.step_info.get('ego_1')
+        sample = zone_tracker.before_step(conn, 'ego', plan.position(vehicle, 'ego'), None)
+        penalty = zone_tracker.after_step(conn, 'ego', sample, True, None) if sample is not None else 0.0
+        return sample, penalty, zone_tracker.step_info.get('ego')
 
     assert record(tracker, 1, 'E75', 2, 50)[2]['phase'] == 'preparation'
     incoming, reward, row = record(tracker, 1, ':J104_0', 2, 1)
@@ -92,8 +95,8 @@ def test_default_zones_cover_both_weaving_connectors_and_full_edges():
     assert row['phase'] == 'weaving' and wrong.demand is None and reward == 0
     assert record(tracker, 3, 'E77', 1, 0)[2]['phase'] == 'exit'
     assert record(tracker, 3, ':J106_0', 0, 1)[2] is None
-    assert tracker.diagnostics['ego_1']['preparation_edge_steps'] == 1
-    assert tracker.diagnostics['ego_1']['phases']['weaving']['preparation_zone_steps'] == 4
+    assert tracker.diagnostics['ego']['preparation_edge_steps'] == 1
+    assert tracker.diagnostics['ego']['phases']['weaving']['preparation_zone_steps'] == 4
 
     config = settings()
     config['stages'] = [{'route': list(O3_D3), 'phases': [
@@ -101,7 +104,7 @@ def test_default_zones_cover_both_weaving_connectors_and_full_edges():
          'accepted_entry_lanes': ['E77_0'], 'preparation_distance_m': 300},
     ]}]
     legacy = RoutePreparation(config)
-    legacy.configure('ego_1', network, plan)
+    legacy.configure('ego', network, plan)
     assert record(legacy, 1, 'E75', 2, 50)[2] is None
     assert record(legacy, 1, ':J104_0', 2, 1)[2] is None
     assert record(legacy, 2, 'E76', 1, 100)[2] is None
@@ -111,11 +114,11 @@ def test_default_zones_cover_both_weaving_connectors_and_full_edges():
 
 def test_zero_weight_unconfigured_route_and_custom_d2_phase():
     tracker = setup(exit_weight=0)
-    stats = tracker.diagnostics['ego_1']
+    stats = tracker.diagnostics['ego']
     assert stats['enabled'] and not stats['phases']['exit']['enabled']
-    assert tracker.ego_phases['ego_1'][3].penalty(0, 5, True, False) == 0
+    assert tracker.ego_phases['ego'][3].penalty(0, 5, True, False) == 0
     route = ('O3', 'E75', 'E76', 'E77', 'E78', 'E82', 'D2')
-    assert setup(route).diagnostics['ego_1']['reason'] == 'unconfigured_route'
+    assert setup(route).diagnostics['ego']['reason'] == 'unconfigured_route'
     cfg = settings()
     cfg['stages'] = [{'route': list(route), 'phases': [
         {'kind': 'exit', 'critical_connection': ['E82', 'D2'],
@@ -124,8 +127,8 @@ def test_zero_weight_unconfigured_route_and_custom_d2_phase():
     tracker = RoutePreparation(cfg)
     tracker.reset(AGENT_IDS)
     network = RouteLaneNetwork(NETWORK)
-    tracker.configure('ego_1', network, network.plan(route, 'passenger'))
-    assert tracker.ego_phases['ego_1'][5].demand == dict(enumerate([0, 0, 0, 1, 2, 3]))
+    tracker.configure('ego', network, network.plan(route, 'passenger'))
+    assert tracker.ego_phases['ego'][5].demand == dict(enumerate([0, 0, 0, 1, 2, 3]))
 
 
 def test_pre_action_gaps_and_physical_motion_gate():
@@ -142,32 +145,32 @@ def test_pre_action_gaps_and_physical_motion_gate():
                            simulation=SimpleNamespace(getTime=lambda: 1.0))
     # A request alone leaves the true motion samples at zero.
     request = SimpleNamespace(road='E77', source_lane=1, target_lane=0, direction=-1, last_motion=None)
-    before = tracker.before_step(conn, 'ego_1', (3, 1), request)
+    before = tracker.before_step(conn, 'ego', (3, 1), request)
     assert before.safe_opportunity
-    assert tracker.after_step(conn, 'ego_1', before, True, None) < 0
-    assert tracker.diagnostics['ego_1']['phases']['exit']['penalty_steps'] == 1
+    assert tracker.after_step(conn, 'ego', before, True, None) < 0
+    assert tracker.diagnostics['ego']['phases']['exit']['penalty_steps'] == 1
 
-    before = tracker.before_step(conn, 'ego_1', (3, 1), request)
+    before = tracker.before_step(conn, 'ego', (3, 1), request)
     state.lateral_speed = -0.1
-    assert tracker.after_step(conn, 'ego_1', before, True, None) == 0
-    assert tracker.step_info['ego_1']['executing_necessary_change']
-    before = tracker.before_step(conn, 'ego_1', (3, 1), request)
+    assert tracker.after_step(conn, 'ego', before, True, None) == 0
+    assert tracker.step_info['ego']['executing_necessary_change']
+    before = tracker.before_step(conn, 'ego', (3, 1), request)
     state.lateral_speed = 0.0
-    assert tracker.after_step(conn, 'ego_1', before, True, None) == 0
+    assert tracker.after_step(conn, 'ego', before, True, None) == 0
 
     state.neighbors = [('rear', -2.4)]
-    before = tracker.before_step(conn, 'ego_1', (3, 1), request)
+    before = tracker.before_step(conn, 'ego', (3, 1), request)
     assert before.demand == 1 and not before.safe_opportunity
-    assert tracker.after_step(conn, 'ego_1', before, True, None) == 0
-    assert tracker.before_step(conn, 'ego_1', (1, 1), None) is None
+    assert tracker.after_step(conn, 'ego', before, True, None) == 0
+    assert tracker.before_step(conn, 'ego', (1, 1), None) is None
 
     state.neighbors = []
-    before = tracker.before_step(conn, 'ego_1', (3, 1), None)
+    before = tracker.before_step(conn, 'ego', (3, 1), None)
     state.lane = 0
-    assert tracker.after_step(conn, 'ego_1', before, True, {
+    assert tracker.after_step(conn, 'ego', before, True, {
         'road': 'E77', 'source_lane': 1, 'target_lane': 0, 'time': 1.1,
     }) == 0
-    assert tracker.diagnostics['ego_1']['phases']['exit']['last_necessary_completion'] == {
+    assert tracker.diagnostics['ego']['phases']['exit']['last_necessary_completion'] == {
         'time_s': 1.1, 'distance_m': 1.0,
     }
     state.lane = 1
@@ -175,9 +178,9 @@ def test_pre_action_gaps_and_physical_motion_gate():
     def missing(ego):
         raise TraCIException('missing follower query')
     vehicle.getRightFollowers = missing
-    assert not tracker.before_step(conn, 'ego_1', (3, 1), None).safe_opportunity
+    assert not tracker.before_step(conn, 'ego', (3, 1), None).safe_opportunity
     vehicle.getRightFollowers = lambda ego: None
-    assert not tracker.before_step(conn, 'ego_1', (3, 1), None).safe_opportunity
+    assert not tracker.before_step(conn, 'ego', (3, 1), None).safe_opportunity
 
 
 @pytest.fixture
@@ -187,14 +190,14 @@ def bonus_step(request):
     settings = (DEFAULT_LINEAR_PREPARATION_SETTINGS if mode == PREPARATION_LINEAR_V1
                 else {'mode': mode, 'stages': DEFAULT_ROUTE_PREPARATION_STAGES})
     tracker = RoutePreparation(settings)
-    tracker.configure('ego_1', network, network.plan(O3_D3, 'passenger'))
+    tracker.configure('ego', network, network.plan(O3_D3, 'passenger'))
     rewards = MASACRewards(MASACRewardConfig())
     state = SimpleNamespace(index=2, road='E76', lane=1, along=50.0, speed=10.0, lateral=0.0,
                             time=1.0, leader=None, follower=('', -1), adjacent=(), offset=0.0)
     vehicle = SimpleNamespace(
         getRoute=lambda _: O3_D3, getRouteIndex=lambda _: state.index, getRoadID=lambda _: state.road,
         getLaneID=lambda _: f'{state.road}_{state.lane}', getLaneIndex=lambda _: state.lane,
-        getLanePosition=lambda ego: state.along if ego == 'ego_1' else state.along + 100,
+        getLanePosition=lambda ego: state.along if ego == 'ego' else state.along + 100,
         getSpeed=lambda _: state.speed, getLateralSpeed=lambda _: state.lateral,
         getLeader=lambda *_: state.leader, getFollower=lambda *_: state.follower,
         getRightLeaders=lambda _: state.adjacent, getRightFollowers=lambda _: (),
@@ -205,15 +208,15 @@ def bonus_step(request):
     lengths = {lane['id']: float(lane['length']) for lanes in network.lanes.values() for lane in lanes.values()}
     conn = SimpleNamespace(vehicle=vehicle, simulation=SimpleNamespace(getTime=lambda: state.time),
                            lane=SimpleNamespace(getWidth=lambda _: 3.2, getLength=lengths.__getitem__,
-                                                getLastStepVehicleIDs=lambda _: ('ego_1',)))
+                                                getLastStepVehicleIDs=lambda _: ('ego',)))
 
     def tick(change=None, complete=None, unavailable_reason=None, **updates):
         if tracker.linear:
-            sample = tracker.before_linear(conn, 'ego_1')
+            sample = tracker.before_linear(conn, 'ego')
         else:
-            sample = tracker.before_bonus(conn, 'ego_1', rewards)
-            candidate = tracker.bonus_change('ego_1', change)
-            target = tracker.target_risk(conn, 'ego_1', sample.motion, candidate, rewards)
+            sample = tracker.before_bonus(conn, 'ego', rewards)
+            candidate = tracker.bonus_change('ego', change)
+            target = tracker.target_risk(conn, 'ego', sample.motion, candidate, rewards)
         state.time += 0.1
         state.along += state.speed * 0.1
         if 'started' in updates:
@@ -221,11 +224,11 @@ def bonus_step(request):
             del updates['started']
         vars(state).update(updates)
         if tracker.linear:
-            reward = tracker.after_linear(conn, 'ego_1', sample, unavailable_reason)
+            reward = tracker.after_linear(conn, 'ego', sample, unavailable_reason)
         else:
-            reward = tracker.after_bonus(conn, 'ego_1', sample, rewards, candidate, target,
+            reward = tracker.after_bonus(conn, 'ego', sample, rewards, candidate, target,
                                          complete, unavailable_reason)
-        return reward, tracker.step_info['ego_1']
+        return reward, tracker.step_info['ego']
 
     return state, tracker, tick
 
@@ -358,7 +361,7 @@ def test_progress_bonus_respects_step_cap(bonus_step):
 def test_v1_first_demand_reduction_is_independent_of_cruise_safety(bonus_step):
     state, tracker, tick = bonus_step
     state.index, state.road, state.lane = 1, 'E75', 5
-    phase = tracker.ego_phases['ego_1'][1]
+    phase = tracker.ego_phases['ego'][1]
     assert list(phase.demand[i] for i in range(6)) == [0, 0, 1, 2, 3, 4]
     assert phase.normalization == 4
     state.leader = ('leader', -2.4)
@@ -370,7 +373,7 @@ def test_v1_first_demand_reduction_is_independent_of_cruise_safety(bonus_step):
         assert row['cruise_bonus'] == 0
         assert row['event_bonus'] == pytest.approx(expected)
         assert reward == pytest.approx(expected)
-    stats = tracker.diagnostics['ego_1']['phases']['preparation']
+    stats = tracker.diagnostics['ego']['phases']['preparation']
     assert stats['cumulative_event_bonus'] == pytest.approx(0.2)
     assert stats['rewarded_progress_m'] == 0
 
@@ -389,7 +392,7 @@ def test_v1_reset_and_stage_transition_do_not_carry_minimum_demand(bonus_step):
     _, row = tick(change, complete, lane=0, started=True)
     assert row['event_bonus'] == pytest.approx(0.1)
     assert row['cruise_bonus'] == pytest.approx(0.005 / V1_REFERENCE_STEP_M)
-    tracker.reset(('ego_1',))
+    tracker.reset(('ego',))
     assert not tracker.minimum_demands
 
 
@@ -472,10 +475,10 @@ def test_bonus_connector_demand_and_all_lanes_ready(bonus_step):
         {'kind': 'weaving', 'critical_connection': ['E75', 'E76'],
          'accepted_entry_lanes': [f'E76_{i}' for i in range(5)]},
     ]}
-    tracker.reset(('ego_1',))
+    tracker.reset(('ego',))
     tracker.stages[O3_D3] = all_ready['phases']
     tracker.preparation_edges.clear()
-    tracker.configure('ego_1', network, network.plan(O3_D3, 'passenger'))
+    tracker.configure('ego', network, network.plan(O3_D3, 'passenger'))
     state.index, state.road, state.lane, state.along = 1, 'E75', 2, 50
     bonus, row = tick()
     assert bonus == pytest.approx(0.0015)
@@ -487,32 +490,31 @@ def test_real_transition_keeps_speed_and_preparation_independent(tmp_path, enabl
     cfg = MASACRewardConfig(route_preparation=enabled, lane_change=False)
     route_file = tmp_path / 'no-traffic.rou.xml'
     route_file.write_text("""<routes>
-        <trip id="ego_1" from="O3" to="D3" depart="0" departLane="0" departSpeed="10"/>
-        <trip id="ego_2" from="O3" to="D3" depart="10" departLane="0" departSpeed="10"/>
+        <trip id="ego" from="O3" to="D3" depart="0" departLane="0" departSpeed="10"/>
     </routes>""")
-    env = MultiEgoEnv(reward_config=cfg, route_file=route_file)
+    env = RouteFixtureEnv(reward_config=cfg, route_file=route_file)
     try:
         env.reset(seed=42)
         conn = env.world.conn
         lane = 'E77_1'
-        conn.vehicle.moveTo('ego_1', lane, 100)
-        _, rewards, _, _, infos = env.step({'ego_1': [0, 0]})
-        step = infos['ego_1']['reward_components']
+        conn.vehicle.moveTo('ego', lane, 100)
+        _, rewards, _, _, infos = env.step({'ego': [0, 0]})
+        step = infos['ego']['reward_components']
         assert step['route_preparation'] == pytest.approx(0.02 * 0.5 * 0.07235 if enabled else 0)
         assert step['efficiency'] == pytest.approx(0.005)
         assert step['route_guidance'] == 0.0
-        assert rewards['ego_1'] == pytest.approx(sum(step.values()))
-        diagnostics = env.reward_summary()['route_preparation_diagnostics']['ego_1']
+        assert rewards['ego'] == pytest.approx(sum(step.values()))
+        diagnostics = env.reward_summary()['route_preparation_diagnostics']['ego']
         assert diagnostics['enabled'] is enabled
         if enabled:
             stats = diagnostics['phases']['preparation']
             assert stats['preparation_zone_steps'] == stats['bonus_steps'] == 1
-            assert infos['ego_1']['route_preparation']['lane_id'] == lane
+            assert infos['ego']['route_preparation']['lane_id'] == lane
 
             vehicle = conn.vehicle
-            vehicle.moveTo('ego_1', 'E76_0', conn.lane.getLength('E76_0') - 0.5)
-            _, _, _, _, infos = env.step({'ego_1': [0, 0]})
-            row = infos['ego_1']['route_preparation']
+            vehicle.moveTo('ego', 'E76_0', conn.lane.getLength('E76_0') - 0.5)
+            _, _, _, _, infos = env.step({'ego': [0, 0]})
+            row = infos['ego']['route_preparation']
             assert row['lane_id'] == 'E76_0'
             assert row['post_lane_id'] == ':J105_0_0'
             assert row['progress_m'] == pytest.approx(1.0)
@@ -524,11 +526,10 @@ def test_real_transition_keeps_speed_and_preparation_independent(tmp_path, enabl
 def test_real_weaving_boundaries_are_counted_once(tmp_path):
     route_file = tmp_path / 'boundary.rou.xml'
     route_file.write_text("""<routes>
-        <trip id="ego_1" from="O3" to="D3" depart="0" departLane="0" departSpeed="10"/>
-        <trip id="ego_2" from="O3" to="D3" depart="60" departLane="0" departSpeed="10"/>
+        <trip id="ego" from="O3" to="D3" depart="0" departLane="0" departSpeed="10"/>
     </routes>""")
     legacy_settings = {'mode': PREPARATION_V1, 'stages': DEFAULT_ROUTE_PREPARATION_STAGES}
-    env = MultiEgoEnv(reward_config=MASACRewardConfig(), route_preparation_settings=legacy_settings,
+    env = RouteFixtureEnv(reward_config=MASACRewardConfig(), route_preparation_settings=legacy_settings,
                       route_file=route_file, collect_control_trace=True)
     trace = EvaluationTrajectory(tmp_path / 'trajectory.jsonl.gz', AGENT_IDS)
     try:
@@ -537,14 +538,14 @@ def test_real_weaving_boundaries_are_counted_once(tmp_path):
         trace.reset(42, conn.getVersion()[1])
         rows = []
         for lane, finish in (('E75_2', 'E76'), ('E76_0', 'E77')):
-            conn.vehicle.moveTo('ego_1', lane, conn.lane.getLength(lane) - 0.5)
+            conn.vehicle.moveTo('ego', lane, conn.lane.getLength(lane) - 0.5)
             for _ in range(100):
-                lane_before = conn.vehicle.getLaneID('ego_1')
-                actions = {'ego_1': [0, 0]}
+                lane_before = conn.vehicle.getLaneID('ego')
+                actions = {'ego': [0, 0]}
                 before = trace.positions(conn.vehicle, actions)
                 _, rewards, _, _, infos = env.step(actions)
                 trace.step(env, len(rows), actions, before, rewards, infos, {})
-                info = infos['ego_1']
+                info = infos['ego']
                 row = info['route_preparation']
                 assert row is not None and row['lane_id'] == lane_before
                 assert info['control_trace']['route_preparation'] == row
@@ -566,7 +567,7 @@ def test_real_weaving_boundaries_are_counted_once(tmp_path):
         assert rows[-1]['phase'] == 'exit' and rows[-1]['reward'] == pytest.approx(0.005 / V1_REFERENCE_STEP_M)
         assert all(r['event_bonus'] == 0 for r in rows)
         assert len({r['time_s'] for r in rows}) == len(rows)
-        stats = env.route_preparation.diagnostics['ego_1']
+        stats = env.route_preparation.diagnostics['ego']
         assert stats['preparation_edge_steps'] == sum(r['phase'] == 'preparation' for r in rows)
         for phase in ('weaving', 'exit'):
             region = [r['reward'] for r in rows if r['phase'] == phase]
@@ -577,8 +578,8 @@ def test_real_weaving_boundaries_are_counted_once(tmp_path):
         env.close()
     with gzip.open(trace.path, 'rt') as stream:
         recorded = [json.loads(line) for line in stream][1:]
-    assert [event['egos']['ego_1']['route_preparation'] for event in recorded] == json.loads(json.dumps(rows))
-    assert [event['egos']['ego_1']['components']['route_preparation'] for event in recorded] == [
+    assert [event['egos']['ego']['route_preparation'] for event in recorded] == json.loads(json.dumps(rows))
+    assert [event['egos']['ego']['components']['route_preparation'] for event in recorded] == [
         row['reward'] for row in rows
     ]
 
@@ -586,19 +587,18 @@ def test_real_weaving_boundaries_are_counted_once(tmp_path):
 def test_real_lane_change_updates_bonus_on_stable_completion(tmp_path):
     route_file = tmp_path / 'lane-change.rou.xml'
     route_file.write_text("""<routes>
-        <trip id="ego_1" from="O3" to="D3" depart="0" departLane="0" departSpeed="10"/>
-        <trip id="ego_2" from="O3" to="D3" depart="60" departLane="0" departSpeed="10"/>
+        <trip id="ego" from="O3" to="D3" depart="0" departLane="0" departSpeed="10"/>
     </routes>""")
     legacy_settings = {'mode': PREPARATION_V1, 'stages': DEFAULT_ROUTE_PREPARATION_STAGES}
-    env = MultiEgoEnv(reward_config=MASACRewardConfig(), route_preparation_settings=legacy_settings,
+    env = RouteFixtureEnv(reward_config=MASACRewardConfig(), route_preparation_settings=legacy_settings,
                       route_file=route_file)
     try:
         env.reset(seed=42)
-        env.world.conn.vehicle.moveTo('ego_1', 'E76_1', 100)
+        env.world.conn.vehicle.moveTo('ego', 'E76_1', 100)
         saw_index_flip_before_completion = False
         for _ in range(100):
-            _, _, _, _, infos = env.step({'ego_1': [0, -5]})
-            info = infos['ego_1']
+            _, _, _, _, infos = env.step({'ego': [0, -5]})
+            info = infos['ego']
             row = info['route_preparation']
             if any(event['event'] == 'completed' for event in info['lane_change_events']):
                 assert row['local_lane_changes'] == 0
@@ -626,17 +626,16 @@ def test_real_lane_change_updates_bonus_on_stable_completion(tmp_path):
 def test_real_safe_progress_dense_net(tmp_path, lane, speed, accel, weighted_readiness, base_net):
     route_file = tmp_path / 'dense.rou.xml'
     route_file.write_text(f"""<routes>
-        <trip id="ego_1" from="O3" to="D3" depart="0" departLane="0" departSpeed="{speed}"/>
-        <trip id="ego_2" from="O3" to="D3" depart="60" departLane="0" departSpeed="2"/>
+        <trip id="ego" from="O3" to="D3" depart="0" departLane="0" departSpeed="{speed}"/>
     </routes>""")
     legacy_settings = {'mode': PREPARATION_V1, 'stages': DEFAULT_ROUTE_PREPARATION_STAGES}
-    env = MultiEgoEnv(reward_config=MASACRewardConfig(), route_preparation_settings=legacy_settings,
+    env = RouteFixtureEnv(reward_config=MASACRewardConfig(), route_preparation_settings=legacy_settings,
                       route_file=route_file)
     try:
         env.reset(seed=42)
-        env.world.conn.vehicle.moveTo('ego_1', lane, 100)
-        _, _, _, _, infos = env.step({'ego_1': [accel, 0]})
-        info = infos['ego_1']
+        env.world.conn.vehicle.moveTo('ego', lane, 100)
+        _, _, _, _, infos = env.step({'ego': [accel, 0]})
+        info = infos['ego']
         assert info['route_preparation']['advancing'] and info['route_preparation']['safety'] == 'safe'
         bonus = 0.005 * weighted_readiness * info['route_preparation']['progress_m'] / V1_REFERENCE_STEP_M
         parts = info['reward_components']
@@ -653,36 +652,22 @@ def test_real_safe_progress_dense_net(tmp_path, lane, speed, accel, weighted_rea
 def test_real_safe_twenty_meters_pays_same_route_bonus(tmp_path, speed, steps):
     route_file = tmp_path / 'same-distance.rou.xml'
     route_file.write_text(f"""<routes>
-        <trip id="ego_1" from="O3" to="D3" depart="0" departLane="0" departSpeed="{speed}"/>
-        <trip id="ego_2" from="O3" to="D3" depart="60" departLane="0" departSpeed="2"/>
+        <trip id="ego" from="O3" to="D3" depart="0" departLane="0" departSpeed="{speed}"/>
     </routes>""")
     legacy_settings = {'mode': PREPARATION_V1, 'stages': DEFAULT_ROUTE_PREPARATION_STAGES}
-    env = MultiEgoEnv(reward_config=MASACRewardConfig(), route_preparation_settings=legacy_settings,
+    env = RouteFixtureEnv(reward_config=MASACRewardConfig(), route_preparation_settings=legacy_settings,
                       route_file=route_file)
     try:
         env.reset(seed=42)
         vehicle = env.world.conn.vehicle
-        vehicle.moveTo('ego_1', 'E76_0', 100)
+        vehicle.moveTo('ego', 'E76_0', 100)
         total = 0.0
         for _ in range(steps):
-            _, _, _, _, infos = env.step({'ego_1': [0, 0]})
-            row = infos['ego_1']['route_preparation']
+            _, _, _, _, infos = env.step({'ego': [0, 0]})
+            row = infos['ego']['route_preparation']
             assert row['readiness'] == 1 and row['safety'] == 'safe'
             total += row['reward']
-        assert vehicle.getLanePosition('ego_1') == pytest.approx(120)
+        assert vehicle.getLanePosition('ego') == pytest.approx(120)
         assert total == pytest.approx(0.005 * 20 / V1_REFERENCE_STEP_M)
     finally:
         env.close()
-
-
-def test_actors_only_initialization_checks_hash_and_uses_identical_weights(tmp_path):
-    source = MultiAgentGaussianActor(ego_ids=AGENT_IDS, nav_dim=2)
-    path = tmp_path / 'source.pt'
-    torch.save({'agent_ids': AGENT_IDS, 'global_step': 100, 'config': {'masac_env_version': 3},
-                'actors': source.state_dict()}, path)
-    actor = MultiAgentGaussianActor(ego_ids=AGENT_IDS, nav_dim=2)
-    with pytest.raises(ValueError, match='SHA-256 mismatch'):
-        initialize_actor_weights(actor, path, '0' * 64, False)
-    info = initialize_actor_weights(actor, path, sha256(path), False)
-    assert info['source_global_step'] == 100
-    assert all(torch.equal(value, actor.state_dict()[key]) for key, value in source.state_dict().items())

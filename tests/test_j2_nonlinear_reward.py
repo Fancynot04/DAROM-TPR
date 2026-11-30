@@ -67,4 +67,5 @@ def test_candidate_preserves_historical_safety_and_is_opt_in(tmp_path):
     with pytest.raises(ValueError, match="Incompatible nonlinear"):
         _resolve_reward(SimpleNamespace(), {**checkpoint, "reward_parameters": {}})
     hashes = source_hashes()
-    assert all(hashes[key] == value for key, value in NONLINEAR_COMPATIBLE_HASHES.items())
+    for key in ("src/envs/route_preparation.py", "src/rewards/masac.py"):
+        assert hashes[key] == NONLINEAR_COMPATIBLE_HASHES[key]

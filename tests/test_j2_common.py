@@ -39,3 +39,22 @@ def test_archived_route_must_match_the_expected_hash(tmp_path):
     config.write(archived)
     with pytest.raises(ValueError, match="route SHA-256"):
         J2CommonEnv(archived, Path(sys.executable), tmp_path, route_sha256="0" * 64)
+
+
+def test_archived_route_with_second_ego_is_rejected(tmp_path):
+    from src.experiment_tracking import sha256
+
+    frozen = FROZEN / "easy" / "Antwerp_J2_easy-s44.sumocfg"
+    config = ET.parse(frozen)
+    net = config.find("input/net-file")
+    net.set("value", str((frozen.parent / net.get("value")).resolve()))
+    route = tmp_path / "episode.rou.xml"
+    routes = ET.Element("routes")
+    for ego_id in ("ego", "ego_2"):
+        ET.SubElement(routes, "trip", {"id": ego_id, "from": "O3", "to": "D3", "depart": "100"})
+    ET.ElementTree(routes).write(route)
+    config.find("input/route-files").set("value", route.name)
+    archived = tmp_path / "episode.sumocfg"
+    config.write(archived)
+    with pytest.raises(ValueError, match="only one controlled Ego"):
+        J2CommonEnv(archived, sys.executable, tmp_path, route_sha256=sha256(route))

@@ -1,6 +1,8 @@
 # DAROM-TPR · J2 单 Ego O3→D3
 
-当前任务使用 J2 Statistical V1。一辆 Ego 从 O3 的 0 号车道以 10 m/s 出发，经 E75、E76、E77 驶向 D3。成功以车辆实际从 D3 正常驶出为准，回合上限为入网后 250 s（2,500 步）。
+当前分支的运行场景为 J2 Statistical V1 单 Ego 的 Easy、Medium、Hard 三档。旧 Antwerp 双 Ego 基线可从历史分支 `exp/o3-d3-homogeneous-masac-v1` 的 `5597067` 复现。
+
+一辆 Ego 从 O3 的 0 号车道以 10 m/s 出发，经 E75、E76、E77 驶向 D3。成功以车辆实际从 D3 正常驶出为准，回合上限为入网后 250 s（2,500 步）。
 
 ## 当前开发状态
 
@@ -22,13 +24,17 @@ J2 单 Ego 的 A/B 公共执行层、观测、DAROM-GRU 编码器和周期掩码
 
 ## J2 训练与评估入口
 
-R0 通过 `--reward-version j2_reward_r0_v1 --time-cost-per-second <每秒成本>` 显式选择，逐步记录 `task`、`time` 和 `total`。新运行使用历史奖励时无需加参数。R0 完整续训校验奖励版本及时间成本。 [R0 计费和续训口径](docs/sumo_environment_specification.md#j2-r0-驾驶奖励)
+单 Ego 短程 rollout 使用 `python -B -m src.envs.j2_common --help` 查看参数。
+
+R0 通过 `--reward-version j2_reward_r0_v1 --time-cost-per-second <每秒成本>` 显式选择，逐步记录 `task`、`time` 和 `total`。新训练省略 `--reward-version` 时使用 `j2_driver_reward_v2_no_stalled`。R0 完整续训校验奖励版本及时间成本。 [R0 计费和续训口径](docs/sumo_environment_specification.md#j2-r0-驾驶奖励)
 
 通过 `--reward-version j2_reward_2183b2_v1 --gamma 0.99` 使用历史 `2183b2` 个人奖励在当前单 Ego J2 上训练。使用 `--replay-final-only` 时，中间节点只保存评估模型，达到预算后将完整 Replay 和训练状态写入 `final-training.pt`。 [历史奖励与最终存档口径](docs/sumo_environment_specification.md#j2-历史个人奖励与最终-replay)
 
 `--reward-version j2_reward_nonlinear_v1 --gamma 0.99` 选择独立候选，采用平方速度奖励和 D3 入口前 400 m 的 Tanh 路线准备奖励。 [候选奖励与距离口径](docs/sumo_environment_specification.md#j2-非线性候选奖励)
 
 独立入口为 `python -B -m src.j2_training`，子命令为 `train` 和 `evaluate`。训练需要指定 `--variant A` 或 `--variant B`、`--steps`、冻结场景 `--config`、官方 SUMO 1.18.0 的 `--sumo-binary` 和新的 `--output` 目录。归档场景同时需要 `--route-sha256`。评估使用同样的场景参数和 `--checkpoint`，取对应 Actor 的确定性动作。输出包含逐步执行日志、训练更新日志、回合指标与 checkpoint。 [训练入口源码](src/j2_training.py)
+
+模型训练种子 `--seed` 默认是 42。每个训练回合的 SUMO 种子为模型训练种子加从 0 开始的回合索引，默认依次为 42、43、44……。训练复用指定的交通路线与出发计划文件，评估继续使用各自场景配置中的 SUMO 种子。
 
 评估可加 `--driving-evaluation-window 2 3`，记录换道决策、请求、物理事件、单前车超车机动与逐步安全和路线证据。两个数分别为换道前后的速度统计窗口，单位为秒。结果写入 `<output>/driving/episode-*/`。 [数据字典与归因口径](docs/sumo_environment_specification.md#j2-驾驶行为评价)
 
@@ -39,6 +45,21 @@ A/B 确定性评估可使用 `python -B -m src.j2_effectiveness_evaluate`，沿�
 J2 任务时限为 2,500 个有效控制步。任务超时计为驾驶失败，保留 −400 任务惩罚并关闭 bootstrap。外部训练预算截断保留下一真实快照并继续 bootstrap。实验奖励 `--reward-version j2_reward_speed_stalled_v1 --gamma 0.99` 在任务奖励上加入按活动步计算的饱和速度项，启用 `Stalled` 终止。 [速度与 Stalled 口径](docs/sumo_environment_specification.md#j2-速度奖励与-stalled-实验)
 
 完整续训文件 `resume-latest.pt` 只在真实回合结束、Replay 和优化器结算完成后保存，并保留 `resume-previous.pt`。`train --resume <文件> --steps <累计预算>` 或 `--additional-steps <追加步数>` 使用新的输出目录，日志保持全局编号。`--pause-after-episode <回合编号>` 可在指定真实回合边界保存后退出。`checkpoint.pt` 和 `step-*.pt` 为评估权重，亦可通过 `--init-weights` 开始新的训练状态。 [终止与续训规范](docs/sumo_environment_specification.md#j2-任务终止与回合边界续训)
+
+### 配对评估与日志统计
+
+标准评估和驾驶有效性评估的 `summary.json` 均记录模型 SHA-256、训练 seed 和步数、训练与评估奖励版本、任务步限、实际 SUMO seed、评估源码版本和 Python 源文件哈希。旧权重未保存的字段为 `null`。无 Git 的远程快照可通过 `--source-manifest` 指定训练入口使用的同格式源码清单。
+
+配对评估使用同一训练 seed、同一步数的 A/B 权重。随仓库提供的清单在 Easy、Medium、Hard 各有一个 seed44 样本。每个样本固定场景档位、输入路线 SHA-256 和配置内的 SUMO seed。归档样本的档位由清单作者标注，配置路径相对于清单。示例命令：
+
+```bash
+python -B -m src.j2_paired_evaluate --cases conf/j2-paired-seed44.json \
+  --checkpoint-a <A权重> --checkpoint-b <B权重> --sumo-binary <SUMO路径> --output <新目录>
+```
+
+`manifest.json` 保存配对输入，`samples.csv` 每个模型、每个样本一行，链接到逐回合证据。`summary.csv` 按档位和模型汇总。到达率和碰撞率以完整评估回合为分母，预算截断单列。速度按完整回合的均速等权平均，通行时间只对到达回合求均值。安全列给出紧急停车回合数；同车道 TTC 先取回合最小值，再对有观测值的回合求均值，同时给出该分母。请求数、提交数、物理完成数分别累计，有效换道率以可判定的完成事件为分母；分母为零时留空。驾驶有效性沿用现有判定版本，缺少反事实证据的事件保留其可判定性限制。
+
+训练计数读取 `summary.json` 的 `steps`、`updates`、`episodes`。逐步明细可含动作前终止记录，回合明细可含预算截断，汇总时按字段和终止原因统计。完整续训使用实验冻结源码，跨版本恢复须单独验证。
 
 ## 冻结背景
 
@@ -69,7 +90,7 @@ Zero Action 的 29 次成功均沿连续的 0 号车道完成，全程无主动�
 
 ## 交互与复现
 
-上述历史单 Ego 基准通过独立 libsumo 适配器调用 [`EmpiricalSingleEgoEnv`](src/envs/multi_ego_env.py)。控制接口接收加速度与横向请求，原始观测为 `31×3`，基准使用的策略输入为 134 维，含通信延迟观测、动作历史和观测年龄。默认 B0 在终止时结算，到达 +50，碰撞、驶离失败和超时各 −100。
+上述历史单 Ego 基准通过独立 libsumo 适配器调用 历史版本的 `EmpiricalSingleEgoEnv`。控制接口接收加速度与横向请求，原始观测为 `31×3`，基准使用的策略输入为 134 维，含通信延迟观测、动作历史和观测年龄。默认 B0 在终止时结算，到达 +50，碰撞、驶离失败和超时各 −100。
 
 在仓库根目录校验冻结文件，或将相同种子的背景重新生成到新目录。
 

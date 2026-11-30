@@ -6,6 +6,7 @@ from dataclasses import asdict
 import json
 from pathlib import Path
 import random
+import subprocess
 from time import perf_counter
 
 import numpy as np
@@ -14,12 +15,13 @@ import torch
 from src.agents.j2_policy import ACTION_SCALE, POLICY_WIDTHS, J2Actor
 from src.agents.j2_replay import J2Replay
 from src.agents.j2_sac import J2SAC, J2SACConfig
-from src.envs.j2_learning import J2Collector, J2LearningEnv, REWARD_VERSION
+from src.envs.j2_learning import J2Collector, J2LearningEnv, REWARD_VERSION, TERMINATION_VERSION
 from src.envs.j2_driving_evaluation import DrivingEvaluation
 from src.experiment_tracking import git_metadata, sha256
 from src.j2_checkpoint import (
-    evaluation_payload, final_snapshot_payload, read_checkpoint, require_resume, restore_rng, restore_training,
-    resume_payload, save_checkpoint, training_contract, validate_resume, validate_weights,
+    episode_traffic, evaluation_payload, final_snapshot_payload, read_checkpoint, require_resume,
+    restore_rng, restore_training, resume_payload, save_checkpoint, training_contract, validate_resume,
+    validate_weights,
 )
 from src.j2_historical_reward import (
     HISTORICAL_REWARD_PARAMETERS, HISTORICAL_REWARD_VERSION, J2HistoricalRewardEnv,
@@ -144,7 +146,7 @@ class EpisodeLog:
                 }}
 
 
-def _make_env(args, *, driving_evaluation=None):
+def _make_env(args, *, driving_evaluation=None, allow_sumo_seed_override=False):
     driving = getattr(args, "driving_evaluation_window", None)
     parameters = getattr(args, "r0_parameters", None)
     if driving:
@@ -161,7 +163,7 @@ def _make_env(args, *, driving_evaluation=None):
         env_type = J2LearningEnv
     return env_type(args.config, args.sumo_binary, args.output / "sumo", route_sha256=args.route_sha256,
                     max_active_steps=getattr(args, "max_active_steps", 2500),
-                    driving_evaluation=driving_evaluation,
+                    driving_evaluation=driving_evaluation, allow_sumo_seed_override=allow_sumo_seed_override,
                     **({"parameters": parameters} if parameters is not None else {}))
 
 
@@ -257,7 +259,7 @@ def _run_training(args, trainer, replay, env, collector, rng, progress, contract
     cfg = trainer.config
     interval = args.checkpoint_every
     committed = progress["steps"]
-    collector.reset()
+    collector.reset(seed=episode_traffic(contract, progress["episodes"])["seed"])
     episode_log = EpisodeLog()
     print(f"J2 {args.variant} | SUMO {env.j2_world.runtime['version']} | steps={committed}→{args.steps}"
           f" | next episode={progress['episodes'] + 1}", flush=True)
@@ -332,7 +334,7 @@ def _run_training(args, trainer, replay, env, collector, rng, progress, contract
                 if pause:
                     break
                 if steps < args.steps:
-                    collector.reset()
+                    collector.reset(seed=episode_traffic(contract, progress["episodes"])["seed"])
                     episode_log = EpisodeLog()
 
         if committed != progress["steps"]:
@@ -365,9 +367,10 @@ def train(args):
     trainer = J2SAC(args.variant, cfg, args.device)
     replay = J2Replay(cfg.replay_capacity, args.seed)
     args.output.mkdir(parents=True, exist_ok=False)
-    env = _make_env(args)
+    env = _make_env(args, allow_sumo_seed_override=True)
     collector = J2Collector(env)
     try:
+        env.j2_world.runtime["max_active_steps"] = env.max_active_steps
         contract = training_contract(trainer, env, args.seed, args.checkpoint_every, args.device,
                                      replay_final_only=args.replay_final_only)
         progress = _initial_progress(args.checkpoint_every)
@@ -390,12 +393,43 @@ def train(args):
                     "source": _training_source(getattr(args, "source_manifest", None)),
                     "traffic_input": env.j2_world.runtime, "parameters": trainer.actor.parameter_counts(),
                     "start_step": start_step, "start_episode": progress["episodes"], "target_steps": args.steps,
+                    "start_traffic": episode_traffic(contract, progress["episodes"]),
                     "additional_steps_planned": args.steps - start_step, "checkpoint_input": load_evidence})
         _run_training(args, trainer, replay, env, collector, rng, progress, contract, load_evidence)
         _write_json(args.output / "summary.json", progress)
         print(json.dumps(progress), flush=True)
     finally:
         env.close()
+
+
+def evaluation_record(args, checkpoint, env):
+    manifest = getattr(args, "source_manifest", None)
+    try:
+        source = _training_source(manifest)
+    except subprocess.CalledProcessError:
+        if manifest is not None:
+            raise
+        source = {"commit": None, "dirty": None}
+    root = Path(__file__).resolve().parent
+    source["python_sha256"] = {str(path.relative_to(root)): sha256(path)
+                               for path in sorted(root.rglob("*.py"))}
+    contract = checkpoint.get("contract", {})
+    runtime = env.j2_world.runtime
+    return {
+        "checkpoint_sha256": sha256(args.checkpoint),
+        "training_seed": checkpoint.get("train_seed"),
+        "training_steps": checkpoint["progress"]["steps"],
+        "training_reward_version": checkpoint.get("reward_version"),
+        "training_max_active_steps": contract.get("max_active_steps", checkpoint.get("runtime", {}).get("max_active_steps")),
+        "evaluation_seed": runtime["seed"],
+        "evaluation_max_active_steps": env.max_active_steps,
+        "evaluation_reward_version": args.reward_version,
+        "evaluation_reward_parameters": getattr(env, "reward_parameters", {}),
+        "evaluation_reward_config": asdict(env.reward_tracker.config),
+        "evaluation_reward_protocol": asdict(env.reward_tracker.protocol),
+        "evaluation_termination_version": getattr(env, "termination_version", TERMINATION_VERSION),
+        "evaluation_source": source,
+    }
 
 
 def evaluate(args):
@@ -408,6 +442,7 @@ def evaluate(args):
     episode = EpisodeLog()
     steps = 0
     try:
+        record = evaluation_record(args, checkpoint, env)
         collector.reset()
         with (args.output / "steps.jsonl").open("w") as stream:
             while True:
@@ -417,7 +452,7 @@ def evaluate(args):
                 _append_json(stream, episode.record(result, frame, 1, steps))
                 if result.done:
                     break
-        summary = {"variant": actor.variant, "checkpoint": str(args.checkpoint.resolve()), "progress": progress,
+        summary = {**record, "variant": actor.variant, "checkpoint": str(args.checkpoint.resolve()), "progress": progress,
                    "runtime": env.j2_world.runtime, **episode.summary(env, 1, steps)}
         _write_json(args.output / "summary.json", summary)
         print(f"J2 {actor.variant} deterministic evaluation | {summary['terminal_reason']} | steps={steps}", flush=True)
@@ -439,6 +474,7 @@ def main():
         command.add_argument("--time-cost-per-second", type=float)
         command.add_argument("--device")
         command.add_argument("--torch-threads", type=int, help="Limit PyTorch intra-op CPU threads for this process")
+        command.add_argument("--source-manifest", type=Path, help="Source snapshot metadata for non-Git deployments")
         if name == "evaluate":
             command.add_argument("--checkpoint", type=Path, required=True)
             command.add_argument("--driving-evaluation-window", type=float, nargs=2,
@@ -451,14 +487,13 @@ def main():
             starting_point = command.add_mutually_exclusive_group()
             starting_point.add_argument("--resume", type=Path, help="Restore a complete episode-boundary checkpoint")
             starting_point.add_argument("--init-weights", type=Path, help="Start fresh training from compatible Actor weights")
-            command.add_argument("--seed", type=int)
+            command.add_argument("--seed", type=int, help="Model RNG seed and first training SUMO seed (default 42)")
             command.add_argument("--checkpoint-every", type=int, help="Save periodically (default 500,000 active steps)")
             command.add_argument("--max-active-steps", type=int, help="Task time limit (default 2,500; smaller for diagnostics)")
             command.add_argument("--pause-after-episode", type=int, help="Exit after saving this completed episode")
             command.add_argument("--trace-resume", action="store_true", help="Log observations and replay sample slots")
             command.add_argument("--replay-final-only", action=argparse.BooleanOptionalAction, default=None,
                                  help="Save Replay and optimizer state only at the final step budget")
-            command.add_argument("--source-manifest", type=Path, help="Verified source snapshot metadata for non-Git deployments")
             for key, value in asdict(J2SACConfig()).items():
                 command.add_argument("--" + key.replace("_", "-"), type=type(value))
     args = parser.parse_args()

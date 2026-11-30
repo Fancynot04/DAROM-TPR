@@ -3,17 +3,22 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-import numpy as np
 import pytest
 
-from src.envs.multi_ego_env import MultiEgoEnv
-from src.envs.observation import RouteGoal, remaining_goal_distance
+from src.envs.episode import DrivingEpisode
+from src.envs.sumo_world import SumoWorld
+
+
 from src.envs.route_lane_plan import DEFAULT_ROUTE_GUIDANCE_RULES, RouteLaneNetwork
 from src.envs.sumo_world import SUMO_DIR
 from src.rewards.masac import (
     LEGACY_MASAC_REWARD_PROTOCOL, MASACRewardConfig, MASACRewardProtocol, MASACRewards, required_gap,
 )
-from train_masac import snapshot
+
+
+class RouteFixtureEnv(DrivingEpisode):
+    def make_world(self, seed):
+        return SumoWorld(route_file=self.route_file, seed=seed)
 
 
 @pytest.mark.parametrize("delta, expected", [(0.4, -0.001), (1.5, -0.0025)])
@@ -132,22 +137,21 @@ def test_merge_bonus_and_efficiency(event, protocol, immediate_bonus, deferred_b
 def test_sumo_emergency_braking_is_mandatory_and_independent_per_ego(tmp_path, monkeypatch, collect_metrics):
     route = tmp_path / "emergency-braking.rou.xml"
     route.write_text("""<routes>
-        <trip id="ego_1" depart="0" from="O3" to="D3" departSpeed="20"/>
-        <trip id="ego_2" depart="3" from="E76" to="D3"/>
+        <trip id="ego" depart="0" from="O3" to="D3" departSpeed="20"/>
     </routes>""")
-    env = MultiEgoEnv(reward_config=MASACRewardConfig(), route_file=route, collect_metrics=collect_metrics)
+    env = RouteFixtureEnv(reward_config=MASACRewardConfig(), route_file=route, collect_metrics=collect_metrics)
     try:
         env.reset(seed=42)
         monkeypatch.setattr(env.world.conn.simulation,
-                            "getEmergencyStoppingVehiclesIDList", lambda: ["ego_1", "traffic_1"])
-        _, rewards, terminated, _, infos = env.step({"ego_1": [0, 0]})
-        assert terminated == {"ego_1": True, "ego_2": False}
-        assert infos["ego_1"]["terminal_reason"] == "Emergency Braking"
-        assert infos["ego_1"]["reward_components"]["task"] == -400
-        assert rewards["ego_1"] < -399
-        assert "ego_1" not in env.world.conn.vehicle.getIDList()
+                            "getEmergencyStoppingVehiclesIDList", lambda: ["ego", "traffic_1"])
+        _, rewards, terminated, _, infos = env.step({"ego": [0, 0]})
+        assert terminated == {"ego": True}
+        assert infos["ego"]["terminal_reason"] == "Emergency Braking"
+        assert infos["ego"]["reward_components"]["task"] == -400
+        assert rewards["ego"] < -399
+        assert "ego" not in env.world.conn.vehicle.getIDList()
         if collect_metrics:
-            assert infos["ego_1"]["evaluation_metrics"]["emergency_stopping"]
+            assert infos["ego"]["evaluation_metrics"]["emergency_stopping"]
     finally:
         env.close()
 
@@ -156,25 +160,24 @@ def test_sumo_emergency_braking_is_mandatory_and_independent_per_ego(tmp_path, m
 def test_sumo_merge_payment_precedes_timeout_for_new_protocol(tmp_path, old_checkpoint):
     route = tmp_path / "timeout.rou.xml"
     route.write_text("""<routes>
-        <trip id="ego_1" depart="0" from="O3" to="D3" departSpeed="20"/>
-        <trip id="ego_2" depart="3" from="E76" to="D3"/>
+        <trip id="ego" depart="0" from="O3" to="D3" departSpeed="20"/>
     </routes>""")
     protocol = (MASACRewardProtocol.from_checkpoint({"merge_on_success": True})
                 if old_checkpoint else MASACRewardProtocol())
-    env = MultiEgoEnv(reward_config=MASACRewardConfig(), reward_protocol=protocol,
+    env = RouteFixtureEnv(reward_config=MASACRewardConfig(), reward_protocol=protocol,
                       route_file=route, max_active_steps=2)
     try:
         env.reset()
-        env.world.conn.vehicle.moveTo("ego_1", "E76_0", 30)
-        _, _, _, _, infos = env.step({"ego_1": [0, 0]})
-        assert "ego_1" in env.reward_tracker.merged
-        assert infos["ego_1"]["reward_components"]["merge"] == (0 if old_checkpoint else 5)
-        _, _, terminated, _, infos = env.step({"ego_1": [0, 0]})
-        assert terminated == {"ego_1": True, "ego_2": False}
-        assert infos["ego_1"]["terminal_reason"] == "Timeout"
-        values = infos["ego_1"]["reward_components"]
+        env.world.conn.vehicle.moveTo("ego", "E76_0", 30)
+        _, _, _, _, infos = env.step({"ego": [0, 0]})
+        assert "ego" in env.reward_tracker.merged
+        assert infos["ego"]["reward_components"]["merge"] == (0 if old_checkpoint else 5)
+        _, _, terminated, _, infos = env.step({"ego": [0, 0]})
+        assert terminated == {"ego": True}
+        assert infos["ego"]["terminal_reason"] == "Timeout"
+        values = infos["ego"]["reward_components"]
         assert (values["task"], values["merge"], values["route_guidance"]) == (-400, 0, 0)
-        assert env.reward_summary()["reward_components"]["ego_1"]["merge"] == (0 if old_checkpoint else 5)
+        assert env.reward_summary()["reward_components"]["ego"]["merge"] == (0 if old_checkpoint else 5)
     finally:
         env.close()
 
@@ -183,14 +186,13 @@ def test_sumo_merge_payment_precedes_timeout_for_new_protocol(tmp_path, old_chec
 def test_sumo_exit_retention_charges_only_on_outward_lane_transition(tmp_path, enabled):
     route = tmp_path / "exit-retention.rou.xml"
     route.write_text("""<routes>
-        <trip id="ego_1" depart="0" from="E77" to="D3" departLane="0" departSpeed="20"/>
-        <trip id="ego_2" depart="30" from="E77" to="D3" departLane="0"/>
+        <trip id="ego" depart="0" from="E77" to="D3" departLane="0" departSpeed="20"/>
     </routes>""")
-    env = MultiEgoEnv(reward_config=MASACRewardConfig(exit_retention=enabled), route_file=route)
+    env = RouteFixtureEnv(reward_config=MASACRewardConfig(exit_retention=enabled), route_file=route)
     try:
         env.reset()
         vehicle = env.world.conn.vehicle
-        ego = "ego_1"
+        ego = "ego"
         previous_lane = vehicle.getLaneID(ego)
         assert previous_lane == "E77_0"
         departures = 0
@@ -211,74 +213,27 @@ def test_sumo_exit_retention_charges_only_on_outward_lane_transition(tmp_path, e
         env.close()
 
 
-@pytest.mark.parametrize(
-    "edge,goal,wrong_lane,right_lane,changes",
-    [("E82", "D1", 2, 4, 1), ("E82", "D2", 3, 1, -1), ("E77", "D3", 4, 0, -4)],
-)
-def test_lane_change_actor_and_missed_exit_with_sumo(tmp_path, edge, goal, wrong_lane, right_lane, changes):
-    route = tmp_path / "exits.rou.xml"
-    route.write_text(f"""<routes>
-        <vType id="ego" maxSpeed="33.3333333333" speedFactor="1"/>
-        <trip id="ego_1" type="ego" depart="0" from="{edge}" to="{goal}"
-              departLane="{wrong_lane}" departSpeed="25"/>
-        <trip id="ego_2" type="ego" depart="3" from="{edge}" to="{goal}"
-              departLane="{right_lane}" departPos="-10" departSpeed="20" arrivalPos="20"/>
-    </routes>""")
-    env = MultiEgoEnv(reward_config=MASACRewardConfig(), route_file=route)
-    try:
-        obs, infos = env.reset()
-        actor, critic, _ = snapshot(env, obs)
-        assert infos["ego_1"]["signed_min_lane_changes"] == changes
-        assert actor[0, 1] == changes
-        np.testing.assert_array_equal(critic[0, :3], actor[0, :3])
-        _, legacy_critic, _ = snapshot(env, obs, critic_uses_actor_ego=False)
-        assert legacy_critic[0, 1] == wrong_lane
-        np.testing.assert_array_equal(legacy_critic[0, :93], obs["ego_1"].ravel())
-
-        env.step({"ego_1": [0, 0]})
-        conn = env.world.conn
-        lane_id = f"{edge}_{wrong_lane}"
-        conn.vehicle.moveTo("ego_1", lane_id, conn.lane.getLength(lane_id) - 5)
-        _, rewards, terminated, _, infos = env.step({"ego_1": [0, 0]})
-        assert terminated == {"ego_1": True, "ego_2": False}
-        assert infos["ego_1"]["terminal_reason"] == "Missed Exit"
-        assert infos["ego_1"]["pre_step_terminal"]
-        assert rewards["ego_1"] == -400
-
-        for _ in range(100):
-            actions = {"ego_2": [0, 0]} if infos["ego_2"]["status"] == "active" else {}
-            _, _, terminated, _, infos = env.step(actions)
-            if terminated["ego_2"]:
-                break
-            if infos["ego_2"]["status"] == "active":
-                assert infos["ego_2"]["signed_min_lane_changes"] == 0
-        assert infos["ego_2"]["terminal_reason"] == "Arrived"
-    finally:
-        env.close()
-
-
 def test_route_deviation_settles_before_next_actor_observation(tmp_path, monkeypatch):
     route = tmp_path / "deviation.rou.xml"
     route.write_text("""<routes>
         <vType id="ego" maxSpeed="33.3333333333" speedFactor="1"/>
-        <trip id="ego_1" type="ego" depart="0" from="E77" to="D2"
+        <trip id="ego" type="ego" depart="0" from="E77" to="D2"
               departLane="0" departSpeed="20"/>
-        <trip id="ego_2" type="ego" depart="3" from="E77" to="D3"/>
     </routes>""")
-    env = MultiEgoEnv(reward_config=MASACRewardConfig(), route_file=route)
+    env = RouteFixtureEnv(reward_config=MASACRewardConfig(), route_file=route)
     try:
         env.reset()
         step = env.world.step
 
         def step_with_deviation():
             time = step()
-            env.world.conn.vehicle.setRoute("ego_1", ["E77", "D3"])
+            env.world.conn.vehicle.setRoute("ego", ["E77", "D3"])
             return time
 
         monkeypatch.setattr(env.world, "step", step_with_deviation)
-        _, _, terminated, _, infos = env.step({"ego_1": [0, 0]})
-        ego = infos["ego_1"]
-        assert terminated == {"ego_1": True, "ego_2": False}
+        _, _, terminated, _, infos = env.step({"ego": [0, 0]})
+        ego = infos["ego"]
+        assert terminated == {"ego": True}
         assert ego["terminal_reason"] == "Missed Exit"
         assert ego["active_steps"] == 1
         assert not ego["pre_step_terminal"]
@@ -443,152 +398,3 @@ def test_lane_change_collision_and_reversal_are_independent(lane_change):
     assert reversal["cumulative_penalty"] == pytest.approx(-0.2)
     assert not tracker.pending_changes
     assert tracker.terminal("Collision") == -500
-
-
-@pytest.mark.parametrize(
-    "origin,goal,arrival",
-    [("E76", "D3", 120), ("O1", "D3", 120), ("O1", "D1", 0)],
-)
-def test_route_goal_observations_with_sumo(tmp_path, origin, goal, arrival):
-    route = tmp_path / "dual.rou.xml"
-    route.write_text(f"""<routes>
-        <vType id="ego" maxSpeed="33.3333333333" speedFactor="1"/>
-        <trip id="ego_1" type="ego" depart="0" from="O3" to="D3" departSpeed="25"/>
-        <trip id="ego_2" type="ego" depart="3" from="{origin}" to="{goal}"
-              departLane="0" departSpeed="20" arrivalPos="{arrival}"/>
-    </routes>""")
-    env = MultiEgoEnv(reward_config=MASACRewardConfig(route_guidance=True), route_file=route)
-    seen = {ego: set() for ego in env.AGENTS}
-    previous = {}
-    try:
-        obs, infos = env.reset()
-        assert infos["ego_2"]["status"] == "waiting"
-        assert "remaining_goal_distance_m" not in infos["ego_2"]
-        assert infos["ego_1"]["remaining_goal_distance_m"] > 1800
-        with pytest.raises(RuntimeError, match="invalid remaining distance"):
-            remaining_goal_distance(env.world.conn, "ego_1", RouteGoal("invalid", 1))
-        with pytest.raises(RuntimeError, match="unable to query route goal"):
-            remaining_goal_distance(env.world.conn, "missing", RouteGoal("D3", 1))
-
-        for _ in range(2000):
-            actor, critic, mask = snapshot(env, obs)
-            assert actor.shape == (2, 136)
-            assert critic.shape == (2, 95)
-            actions = {}
-            for i, ego in enumerate(env.AGENTS):
-                if not mask[i]:
-                    continue
-                info = infos[ego]
-                distance = info["remaining_goal_distance_m"]
-                assert actor[i, 0] == pytest.approx(distance)
-                np.testing.assert_array_equal(critic[i, :3], actor[i, :3])
-                if ego in previous:
-                    old_road, old_distance = previous[ego]
-                    # SUMO uses estimated lengths for downstream internal connectors.
-                    if old_road == info["road_id"]:
-                        assert 0 <= old_distance - distance <= 3.34 + 1e-6
-                    else:
-                        assert abs(old_distance - distance) <= 9
-                previous[ego] = info["road_id"], distance
-                seen[ego].add(info["road_id"])
-                conn = env.world.conn
-                lane = conn.vehicle.getLaneIndex(ego)
-                lateral = 0
-                if ego == "ego_2" and origin == "E76" and info["road_id"] == "E76":
-                    # Repeat left across the index flip, then return to the exit lane.
-                    completed = sum(
-                        event["ego_id"] == ego and event["event"] == "completed"
-                        for event in env.reward_tracker.lane_change_events
-                    )
-                    lateral = (5, -5, 0)[completed]
-                    assert lane in (0, 1)
-                if ego == "ego_2" and origin == "O1" and goal == "D3" and info["road_id"] == "E75":
-                    lateral = -5 if lane > 1 else 0
-                actions[ego] = [0, lateral]
-            obs, rewards, terminated, _, infos = env.step(actions)
-            assert np.isfinite(list(rewards.values())).all()
-            for ego, info in infos.items():
-                values = info["reward_components"]
-                if values["merge"]:
-                    assert ego == "ego_1"
-                    assert info["terminal_reason"] is None
-                    assert info["road_id"] in ("E75", "E76")
-                    assert values["merge"] == 5
-                    assert values["task"] == 0
-                if values["route_guidance"]:
-                    assert ego == "ego_1"
-                    assert info["road_id"] == "E77"
-            if all(terminated.values()):
-                break
-
-        assert env.terminal_reasons == dict.fromkeys(env.AGENTS, "Arrived")
-        ego_1, ego_2 = env.reward_summary()["reward_components"].values()
-        assert (ego_1["task"], ego_1["merge"], ego_1["route_guidance"]) == (50, 5, 5)
-        assert (ego_2["task"], ego_2["merge"], ego_2["route_guidance"]) == (50, 0, 0)
-        assert {"O3", "E75", "E76", "E77", "D3"} <= seen["ego_1"]
-        assert origin in seen["ego_2"]
-        if arrival > 0:
-            assert goal in seen["ego_2"]
-        else:
-            assert goal not in seen["ego_2"]
-        assert any(road.startswith(":") for road in seen["ego_1"])
-        assert env.route_goals["ego_2"] == RouteGoal(goal, arrival)
-        assert 0 < previous["ego_2"][1] < 3.34
-        if origin == "E76":
-            events = env.reward_summary()["lane_change_events"]
-            assert [event["event"] for event in events] == [
-                "started", "completed", "started", "completed",
-            ]
-            assert [event["target_lane"] for event in events] == [1, 1, 0, 0]
-    finally:
-        env.close()
-
-
-@pytest.mark.parametrize("actor_leader_features", [False, True])
-def test_real_leader_gap_and_ttc_beyond_old_lookahead(tmp_path, actor_leader_features):
-    route = tmp_path / "following.rou.xml"
-    route.write_text("""<routes>
-        <vType id="ego" maxSpeed="33.3333333333" speedFactor="1" length="5" minGap="2.5"/>
-        <trip id="ego_2" type="ego" depart="0" from="E76" to="D3"
-              departLane="0" departPos="200" departSpeed="0"/>
-        <trip id="ego_1" type="ego" depart="0.1" from="E76" to="D3"
-              departLane="0" departPos="10" departSpeed="30"/>
-    </routes>""")
-    env = MultiEgoEnv(reward_config=MASACRewardConfig(), route_file=route,
-                      actor_leader_features=actor_leader_features)
-    try:
-        observations, infos = env.reset()
-        actor_obs, critic_obs, _ = snapshot(env, observations)
-        assert actor_obs.shape == (2, 139 if actor_leader_features else 136)
-        assert critic_obs.shape == (2, 95)
-        if actor_leader_features:
-            np.testing.assert_array_equal(actor_obs[1, 93:96], [120, 0, 10])
-        vehicle = env.world.conn.vehicle
-        vehicle.setSpeed("ego_2", 0)
-        _, _, _, _, infos = env.step({"ego_2": [0, 0]})
-        assert all(info["status"] == "active" for info in infos.values())
-        vehicle.moveTo("ego_2", "E76_0", vehicle.getLanePosition("ego_1") + 65)
-        leader, reported_gap = vehicle.getLeader("ego_1", 120)
-        assert leader == "ego_2"
-        assert reported_gap == pytest.approx(57.5)
-        observations, _ = env._build_output()
-        update = env.delay_buffer.update
-        env.delay_buffer.update = lambda ego, observation: update(ego, observation, delay=0)
-        env._update_policy_observations(observations, {
-            ego: {} for ego in env.AGENTS
-        })
-        actor_obs, critic_obs, _ = snapshot(env, observations)
-        np.testing.assert_array_equal(critic_obs[:, :3], actor_obs[:, :3])
-        np.testing.assert_array_equal(critic_obs[0, 3:93], observations["ego_1"][1:].ravel())
-        np.testing.assert_array_equal(critic_obs[0, 93:], env.target_exit_features("ego_1"))
-        if actor_leader_features:
-            assert actor_obs[0, 93:96] == pytest.approx([60, 30, 2])
-        _, _, _, _, infos = env.step(dict.fromkeys(env.AGENTS, [0, 0]))
-        assert infos["ego_1"]["following_risks"] == pytest.approx({
-            "gap_risk": 0, "ttc_risk": 1 / 3, "following_reward": -1 / 30,
-            "rear_gap_risk": 0, "rear_ttc_risk": 0, "rear_following_reward": 0,
-        })
-        assert infos["ego_2"]["following_risks"]["rear_ttc_risk"] == pytest.approx(1 / 3)
-        assert infos["ego_2"]["reward_components"]["rear_following"] == pytest.approx(-1 / 30)
-    finally:
-        env.close()

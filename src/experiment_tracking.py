@@ -34,7 +34,7 @@ def runtime_versions():
 
 def evaluation_fingerprint():
     root = Path(__file__).resolve().parents[1]
-    paths = sorted((root / 'src').rglob('*.py')) + [root / 'evaluate_masac.py', root / 'train_masac.py']
+    paths = sorted((root / 'src').rglob('*.py'))
     return {str(path.relative_to(root)): sha256(path) for path in paths}
 
 

@@ -9,7 +9,7 @@ import torch
 from src.agents.j2_replay import DecisionFrame, J2Replay, Transition
 from src.agents.j2_sac import J2SAC
 from src.envs.j2_learning import J2Collector, REWARD_VERSION, TERMINATION_VERSION
-from src.envs.multi_ego_env import EmpiricalSingleEgoEnv
+from src.envs.j2_common import J2CommonEnv
 from src.envs.j2_observation import J2ObservationSnapshot
 from src.j2_checkpoint import (TRAFFIC_STRATEGY, capture_rng, evaluation_payload, final_snapshot_payload,
                                read_checkpoint, require_resume, restore_rng, resume_payload, save_checkpoint,
@@ -103,14 +103,21 @@ def test_strict_resume_and_legacy_evaluation(tmp_path):
 
     contract = {key: weights[key] for key in ("variant", "sac", "observation", "train_seed", "reward_version",
                                               "termination_version", "action_version", "network_version", "networks")}
-    contract["traffic"] = {"strategy": TRAFFIC_STRATEGY, "seed": 44001}
+    contract["traffic"] = {"strategy": TRAFFIC_STRATEGY, "seed": 42, "config_seed": 44001}
     replay = J2Replay(trainer.config.replay_capacity, 42)
     replay.add(Transition(frame(0), np.zeros(2), -400, None, terminated=True))
     progress = dict(steps=1, episodes=1, replay_size=1, warmup_steps=1, next_resume_step=2, next_eval_checkpoint_step=2)
     env = SimpleNamespace(observation_snapshot=lambda: None, terminations={"ego": True}, terminal_reasons={"ego": "Timeout"})
     collector = SimpleNamespace(env=env, pending=None)
     state = resume_payload(trainer, replay, progress, contract, {}, np.random.default_rng(42), "cpu", collector)
+    assert state["next_traffic"] == {"strategy": TRAFFIC_STRATEGY, "seed": 43, "episode_index": 1}
     validate_resume(state, contract)
+    repeated_seed = {**state, "next_traffic": {**state["next_traffic"], "seed": 42}}
+    with pytest.raises(ValueError, match="next traffic state"):
+        validate_resume(repeated_seed, contract)
+    old_traffic = {**state, "contract": {**contract, "traffic": {"strategy": "fixed_input_config_v1", "seed": 44001}}}
+    with pytest.raises(ValueError, match="Incompatible J2 full resume: traffic"):
+        validate_resume(old_traffic, contract)
     for field, value in (("reward_version", REWARD_VERSION + "_other"),
                          ("termination_version", TERMINATION_VERSION + "_other"), ("variant", "B"), ("observation", {})):
         match = "Incompatible"
@@ -167,5 +174,5 @@ def test_mid_episode_snapshot_keeps_replay_but_rejects_full_resume(tmp_path):
 @pytest.mark.parametrize("option", ["stalled_terminate", "stalled_shadow", "stalled_block_grace_s",
                                     "stalled_match_route_links"])
 def test_single_ego_does_not_accept_retired_stalled_options(option):
-    with pytest.raises(TypeError, match="unavailable in single-Ego"):
-        EmpiricalSingleEgoEnv(**{option: True})
+    with pytest.raises(TypeError, match="unexpected keyword argument"):
+        J2CommonEnv(None, None, None, **{option: True})

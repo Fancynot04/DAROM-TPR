@@ -17,9 +17,9 @@ TERMINATION_VERSION = "j2_task_timeout_terminal_v2"
 
 class J2LearningEnv(J2CommonEnv):
     def __init__(self, config, binary, work_dir, *, route_sha256=None, max_active_steps=2500,
-                 driving_evaluation=None):
+                 driving_evaluation=None, allow_sumo_seed_override=False):
         super().__init__(config, binary, work_dir, route_sha256=route_sha256, reward_config=MASACRewardConfig(),
-                         driving_evaluation=driving_evaluation)
+                         driving_evaluation=driving_evaluation, allow_sumo_seed_override=allow_sumo_seed_override)
         if max_active_steps < 1:
             raise ValueError("J2 task time limit must be positive")
         self.max_active_steps = max_active_steps
@@ -55,10 +55,12 @@ class J2Collector:
         self.env = env
         self.pending = None
 
-    def reset(self):
+    def reset(self, seed=None):
         if self.pending is not None:
             raise RuntimeError("Flush the prior episode before resetting J2 replay collection")
-        return self.env.reset()
+        if seed is None:
+            return self.env.reset()
+        return self.env.reset(seed=seed)
 
     def step(self, frame, raw_action):
         if frame.observation is not self.env.observation_snapshot():

@@ -1,0 +1,20 @@
+[
+  {
+    "tier": "easy",
+    "config": "../sumo_new/j2_statistical_v1/easy/Antwerp_J2_easy-s44.sumocfg",
+    "seed": 44,
+    "input_route_sha256": "4467c3b8563d74f49716d79255cd0915625e716bd861da9a59092da531fd17a5"
+  },
+  {
+    "tier": "medium",
+    "config": "../sumo_new/j2_statistical_v1/medium/Antwerp_J2_medium-s44.sumocfg",
+    "seed": 44,
+    "input_route_sha256": "60c9ea46eee93400a0b3c40229ddcfd5364135318c49578a18e6af40c31c19d1"
+  },
+  {
+    "tier": "hard",
+    "config": "../sumo_new/j2_statistical_v1/hard/Antwerp_J2_hard-s44.sumocfg",
+    "seed": 44,
+    "input_route_sha256": "7f92e732ea9cc40148b40f5d08b4a95918f66f44148ee8e4bbc52f95df13335a"
+  }
+]

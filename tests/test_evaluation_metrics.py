@@ -1,23 +1,18 @@
 """Metric contracts and read-only diagnostics against the frozen reference."""
 import ast
 import math
-import random
 import subprocess
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
-import torch
 
 from src.evaluation_metrics import (
     AgentMetrics, BrakingResponse, aggregate, joint_record, lane_end_arrival_fields, measured_jerk,
 )
-from src.evaluation_results import validate_results
 from src.evaluation_warnings import read_sumo_warnings
-from src.envs.multi_ego_env import MultiEgoEnv
 from src.envs.sumo_world import SumoWorld
-from src.agents.masac import MultiAgentGaussianActor
-from train_masac import snapshot, AGENT_IDS
+from src.evaluation_results import ARCHIVED_AGENT_IDS as AGENT_IDS
 
 
 def reference_function(path, name, extra=None):
@@ -95,110 +90,6 @@ def test_masks_counts_and_aggregation():
     with pytest.raises(ValueError): AgentMetrics().observe(sample(float('nan')), False)
 
 
-def rollout(diagnostics, stochastic=False, steps=35):
-    random.seed(200001); np.random.seed(200001); torch.manual_seed(200001)
-    actors = MultiAgentGaussianActor(); actors.eval()
-    env = MultiEgoEnv(collect_metrics=diagnostics)
-    trace = []
-    try:
-        obs, _ = env.reset(seed=200001)
-        with torch.inference_mode():
-            for _ in range(steps):
-                policy, critic, mask = snapshot(env, obs)
-                action, _ = actors(torch.from_numpy(policy[None]), torch.from_numpy(mask[None]),
-                                   deterministic=not stochastic)
-                actions = {key: action[0, i].tolist() for i, key in enumerate(AGENT_IDS) if mask[i] == 1}
-                obs, reward, done, trunc, infos = env.step(actions)
-                trace.append((action.numpy().copy(), np.stack(list(obs.values())), reward, done, trunc,
-                              env.step_count, tuple(infos[k]['terminal_reason'] for k in AGENT_IDS)))
-                if all(done.values()): break
-    finally:
-        env.close()
-    return trace, torch.get_rng_state(), np.random.get_state(), random.getstate()
-
-
-def assert_trace_equal(a, b):
-    assert len(a[0]) == len(b[0])
-    for x, y in zip(a[0], b[0]):
-        np.testing.assert_array_equal(x[0], y[0]); np.testing.assert_array_equal(x[1], y[1])
-        assert x[2:] == y[2:]
-    assert torch.equal(a[1], b[1])
-    np.testing.assert_equal(a[2], b[2]); assert a[3] == b[3]
-
-
-def test_real_sumo_diagnostic_behavior_and_rng_parity():
-    assert_trace_equal(rollout(False, steps=4500), rollout(True, steps=4500))
-    first = rollout(True, stochastic=True)
-    assert_trace_equal(first, rollout(True, stochastic=True))
-    assert_trace_equal(first, rollout(False, stochastic=True))
-
-
-def test_evaluator_files_and_incomplete_error():
-    from pathlib import Path
-    import uuid
-    tmp_path = Path("tmp/ai/masac_metrics") / str(uuid.uuid4())
-    tmp_path.mkdir(parents=True)
-    import csv
-    import gzip
-    import json
-    from evaluate_masac import evaluate
-    torch.manual_seed(19)
-    actors = MultiAgentGaussianActor()
-    checkpoint = tmp_path / 'fixture.pt'
-    torch.save({'agent_ids': AGENT_IDS, 'actors': actors.state_dict(), 'global_step': 0}, checkpoint)
-    args = SimpleNamespace(checkpoint=checkpoint, episodes=1, seed_start=200001,
-                           max_steps=4500, stochastic=False, output=tmp_path / 'summary.json')
-    report = evaluate(args)
-    assert json.loads(args.output.read_text()) == report
-    with (tmp_path / 'episodes.csv').open() as stream:
-        row, = list(csv.DictReader(stream))
-    assert int(row['global_steps']) == report['global_steps']
-    assert int(row['agent_steps_sum']) == report['agent_steps_sum']
-    assert report['agent_steps_sum'] == sum(r['agent_steps'] for r in report['per_agent'].values())
-    assert report['global_steps'] < report['agent_steps_sum']
-    assert 'joint_lane_end_block_free_arrival' in row
-    assert report['records'][0]['traffic_sumo_warnings'] is not None
-    assert validate_results(args.output) == report
-    trace = tmp_path / report['trajectory']['file']
-    with gzip.open(trace, 'rt', encoding='utf-8') as stream:
-        samples = [json.loads(line) for line in stream]
-    assert samples[0]['event'] == 'reset' and samples[0]['seed'] == 200001
-    assert len(samples) - 1 == report['global_steps']
-    assert samples[1]['egos']['ego_1']['pre_position'] is not None
-    assert samples[1]['egos']['ego_1']['control'] is not None
-    observed_terminals = {ego: sample['egos'][ego]['terminal']
-                          for sample in samples[1:] for ego in AGENT_IDS
-                          if sample['egos'][ego]['terminal'] is not None}
-    assert observed_terminals == report['records'][0]['outcomes']
-
-    args.decision_interval_steps = 2
-    args.output = tmp_path / 'decision-interval-2' / 'summary.json'
-    slower = evaluate(args)
-    assert validate_results(args.output) == slower
-    assert slower['environment']['decision_interval_s'] == 0.2
-    trace_path = args.output.parent / slower['trajectory']['file']
-    with gzip.open(trace_path, 'rt', encoding='utf-8') as stream:
-        slower_samples = [json.loads(line) for line in stream][1:]
-    assert len(slower_samples) == slower['global_steps']
-    for ego in AGENT_IDS:
-        rows = [sample['egos'][ego] for sample in slower_samples
-                if sample['egos'][ego]['action'] is not None]
-        assert len(rows) > 2
-        assert slower['actor_decisions'][ego] == (len(rows) + 1) // 2
-        for i, row in enumerate(rows):
-            assert row['actor_decision'] == (i % 2 == 0)
-            if not row['actor_decision']:
-                assert row['action'] == [rows[i - 1]['action'][0], 0.0]
-                if row['metrics'] is not None:
-                    assert row['metrics']['pre']['request_direction'] == 0
-
-    args.max_steps = 1
-    args.output = tmp_path / 'incomplete' / 'summary.json'
-    with pytest.raises(RuntimeError, match='incomplete episode'): evaluate(args)
-    assert not args.output.exists()
-    assert not (args.output.parent / trace.name).exists()
-
-
 def test_lane_end_warnings_are_grouped_and_exclude_only_blocked_arrivals(tmp_path):
     path = tmp_path / "warnings.log"
     path.write_text("\n".join([
@@ -266,28 +157,6 @@ def test_real_sumo_writes_wrong_lane_stop_to_warning_log(tmp_path):
     assert blocks[0]["lane_id"] == lane
 
 
-def test_real_terminal_braking_before_removal():
-    env = MultiEgoEnv(collect_metrics=True)
-    try:
-        env.reset(seed=200001)
-        active = [k for k in AGENT_IDS if env.egos[k].state.status == 'active']
-        for key in active:
-            env.active_steps[key] = env.max_active_steps - 1
-        _, rewards, done, _, infos = env.step({key: [-6., 0.] for key in active})
-        for key in active:
-            assert done[key]
-            raw = infos[key]['evaluation_metrics']
-            assert raw['post_acceleration'] is not None
-            assert key not in env.world.conn.vehicle.getIDList()
-            m = AgentMetrics(); m.observe(raw, True)
-            record = m.finish(infos[key]['terminal_reason'], rewards[key])
-            assert record['hard_braking_samples'] == 1
-            assert record['jerk_samples'] == 0
-            assert record['hard_braking_steps'] == int(raw['post_acceleration'] <= -4.5)
-    finally:
-        env.close()
-
-
 def test_frozen_reference_speed_success_and_recorder_dt():
     source = subprocess.check_output(['git', 'show', '913a73f:evaluate_sac_delay.py'], text=True)
     tree = ast.parse(source)
@@ -311,7 +180,6 @@ def test_frozen_reference_speed_success_and_recorder_dt():
         assert AgentMetrics().finish(outcome, 0)['success'] == old
     recorder = subprocess.check_output(['git', 'show', '913a73f:src/trajectory_recorder.py'], text=True)
     assert "(after - before) / self.dt" in recorder
-
 
 
 def test_braking_response_times_follow_first_ttc_encounter():

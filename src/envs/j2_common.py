@@ -19,7 +19,7 @@ from .j2_observation import (
     ACTOR_DIM, CRITIC_DIM, J2_ASYNC_OBS_V1, J2ObservationSnapshot,
     observation_schema, remaining_d3_entry_distance,
 )
-from .multi_ego_env import EmpiricalSingleEgoEnv
+from .episode import DrivingEpisode
 from .sumo_world import SUMO_DIR, SumoWorld
 
 
@@ -48,6 +48,7 @@ class J2CommonWorld(SumoWorld):
         route = (config.parent / _option(root, "input/route-files")).resolve()
         seed = int(_option(root, "random_number/seed"))
         super().__init__(seed=seed, route_file=route)
+        self.config_seed = seed
 
         hashes = dict(line.split(maxsplit=1)[::-1] for line in (FROZEN / "SHA256SUMS").read_text().splitlines()
                       if line.strip())
@@ -87,6 +88,10 @@ class J2CommonWorld(SumoWorld):
         self.work_dir.mkdir(parents=True, exist_ok=True)
         routes = ET.parse(route)
         ego_entries = [x for x in routes.getroot() if x.get("id") == "ego" and x.tag != "vType"]
+        if any(x.tag in ("trip", "vehicle", "flow") and
+               (x.get("id") in ("ego_1", "ego_2") or
+                (x.get("type") == "ego" and x.get("id") != "ego")) for x in routes.getroot()):
+            raise ValueError("J2 accepts only one controlled Ego")
         if stock_tier is None and (len(ego_entries) != 1 or ego_entries[0].tag != "trip"
                                    or ego_entries[0].get("from") != "O3"
                                    or ego_entries[0].get("to") != "D3"):
@@ -128,7 +133,7 @@ class J2CommonWorld(SumoWorld):
         self.label = folder.name
         command = [str(self.binary), "-c", str(self.config), "--net-file", str(self.net_file),
                    "--route-files", str(self.route_file), "--additional-files", str(additional),
-                   "--no-step-log", "true"]
+                   "--seed", str(self.seed), "--no-step-log", "true"]
         traci.start(command, label=self.label)
         self.conn = traci.getConnection(self.label)
         try:
@@ -137,6 +142,7 @@ class J2CommonWorld(SumoWorld):
             dt = simulation.getDeltaT()
             resolution = float(simulation.getOption("lateral-resolution"))
             if (live_version != f"SUMO {VERSION}" or not isclose(dt, .1) or not isclose(resolution, .8)
+                    or int(simulation.getOption("seed")) != self.seed
                     or Path(simulation.getOption("net-file")).resolve() != self.net_file
                     or Path(simulation.getOption("route-files")).resolve() != self.route_file
                     or len(self.conn.inductionloop.getIDList()) != 44):
@@ -145,18 +151,20 @@ class J2CommonWorld(SumoWorld):
             self.close()
             raise
         self.runtime.update(version=live_version, step_s=dt, lateral_resolution=resolution,
-                            command=command)
+                            seed=self.seed, command=command)
         return self.conn
 
 
-class J2CommonEnv(EmpiricalSingleEgoEnv):
+class J2CommonEnv(DrivingEpisode):
     """Shared A/B execution protocol, available independently of any Actor."""
 
     def __init__(self, config, binary, work_dir, *, route_sha256=None,
-                 observation_version=J2_ASYNC_OBS_V1, reward_config=None, driving_evaluation=None):
+                 observation_version=J2_ASYNC_OBS_V1, reward_config=None, driving_evaluation=None,
+                 allow_sumo_seed_override=False):
         if observation_version not in (J2_ASYNC_OBS_V1, "legacy"):
             raise ValueError(f"Unsupported J2 observation version: {observation_version}")
         self.j2_world = J2CommonWorld(config, binary, work_dir, route_sha256)
+        self.allow_sumo_seed_override = allow_sumo_seed_override
         super().__init__(route_file=self.j2_world.route_file, collect_control_trace=True,
                          lateral_decision_interval_steps=5, decision_intent_history=True,
                          lane_change_request=LaneChangeRequest("uniform", 4.0), reward_config=reward_config)
@@ -204,10 +212,13 @@ class J2CommonEnv(EmpiricalSingleEgoEnv):
         return self.j2_world
 
     def reset(self, seed=None):
-        if seed is not None and seed != self.j2_world.seed:
+        config_seed = self.j2_world.config_seed
+        if seed is not None and seed != config_seed and not self.allow_sumo_seed_override:
             raise ValueError("Use the seed declared in the J2 configuration")
+        self.j2_world.seed = config_seed if seed is None else seed
         try:
-            result = super().reset(seed=self.j2_world.seed)
+            # The explicit override is for SUMO. Keep observation delay tied to the input config.
+            result = super().reset(seed=config_seed)
             vehicle = self.world.conn.vehicle
             effective = (tuple(vehicle.getRoute("ego")), vehicle.getSpeedMode("ego"),
                          vehicle.getLaneChangeMode("ego"), vehicle.getMaxSpeedLat("ego"))
@@ -258,7 +269,7 @@ def add_j2_rollout_arguments(parser):
 
 
 def run_j2_rollout(args):
-    """Handle the optional scripted rollout before either MASAC entry initializes."""
+    """Run the scripted rollout using the common J2 protocol."""
     config, binary, work_dir, steps, digest = (
         getattr(args, name, None) for name in
         ("j2_config", "j2_sumo_binary", "j2_work_dir", "j2_rollout_steps", "j2_route_sha256")
@@ -292,3 +303,12 @@ def run_j2_rollout(args):
     finally:
         env.close()
     return True
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Run a scripted J2 single-Ego rollout.")
+    add_j2_rollout_arguments(parser)
+    if not run_j2_rollout(parser.parse_args()):
+        parser.error("provide the J2 configuration, binary, work directory and rollout length")

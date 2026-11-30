@@ -11,6 +11,7 @@ from src.j2_checkpoint import (
     PRE_NONLINEAR_REWARD_HASHES, TRAFFIC_STRATEGY, evaluation_payload, resume_payload, source_hashes, validate_resume,
 )
 from src.j2_historical_reward import HISTORICAL_ENTRY_HASHES
+from src.j2_nonlinear_reward import NONLINEAR_COMPATIBLE_HASHES
 from src.j2_r0 import PRE_R0_ENTRY_HASHES, R0Parameters, R0Rewards, R0_VERSION, components
 from src.j2_training import _resolve_reward
 
@@ -80,7 +81,7 @@ def test_reward_checkpoint_rejects_cross_version_and_cost(variant):
     weights = evaluation_payload(trainer, {"steps": 1}, runtime, 42)
     keys = ("variant", "sac", "observation", "train_seed", "reward_version", "termination_version", "reward_parameters")
     contract = {key: weights[key] for key in keys}
-    contract["traffic"] = {"strategy": TRAFFIC_STRATEGY, "seed": 44001}
+    contract["traffic"] = {"strategy": TRAFFIC_STRATEGY, "seed": 42, "config_seed": 44001}
     replay = J2Replay(trainer.config.replay_capacity, 42)
     obs = J2ObservationSnapshot(0, 0., 0, np.zeros(139), np.zeros(98))
     replay.add(Transition(DecisionFrame(obs, True), np.zeros(2), -400.05, None, terminated=True))
@@ -102,7 +103,7 @@ def test_reward_checkpoint_rejects_cross_version_and_cost(variant):
     with pytest.raises(ValueError, match="reward_version"):
         validate_resume(old_state, contract)
     # Legacy-only migration accepts exactly the reviewed predecessor with other hashes intact.
-    legacy["source_hashes"] = source_hashes()
+    legacy["source_hashes"] = {**source_hashes(), **NONLINEAR_COMPATIBLE_HASHES}
     for entries in (HISTORICAL_ENTRY_HASHES, PRE_R0_ENTRY_HASHES):
         prior = {**legacy, "source_hashes": {**legacy["source_hashes"], **PRE_NONLINEAR_REWARD_HASHES, **entries}}
         old_state["contract"] = prior

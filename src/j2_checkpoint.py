@@ -26,7 +26,7 @@ from src.j2_speed_stalled import SPEED_STALLED_ENTRY_HASHES, SPEED_STALLED_VERSI
 CHECKPOINT_VERSION = 2
 NETWORK_VERSION = "j2_darom_twin_q_v1"
 ACTION_VERSION = "j2_period_masked_joint_action_v1"
-TRAFFIC_STRATEGY = "fixed_input_config_v1"
+TRAFFIC_STRATEGY = "train_seed_plus_episode_index_v1"
 ACTION_SEMANTICS = {"range": [-ACTION_SCALE, ACTION_SCALE], "lateral_period_steps": 5,
                     "replay": "longitudinal_and_period_masked_continuous_lateral_intent",
                     "log_density": "normalized_tanh_per_dimension"}
@@ -92,7 +92,7 @@ def training_contract(trainer, env, seed, checkpoint_every, device, *, replay_fi
             "reward_protocol": asdict(tracker.protocol),
             "termination_version": getattr(env, "termination_version", TERMINATION_VERSION),
             "max_active_steps": env.max_active_steps,
-            "traffic": {"strategy": TRAFFIC_STRATEGY, "seed": runtime["seed"],
+            "traffic": {"strategy": TRAFFIC_STRATEGY, "seed": seed, "config_seed": env.j2_world.config_seed,
                         **{key: runtime[key] for key in ("config_sha256", "net_sha256", "input_route_sha256",
                                                          "route_sha256", "binary_sha256")}},
             "executor": {"sumo": VERSION, "route": list(EGO_ROUTE), "dt": .1, "resolution": .8,
@@ -137,6 +137,12 @@ def require_resume(state):
         raise ValueError("J2 resume checkpoint is not at an episode boundary")
 
 
+def episode_traffic(contract, episode_index):
+    traffic = contract["traffic"]
+    return {"strategy": traffic["strategy"], "seed": traffic["seed"] + episode_index,
+            "episode_index": episode_index}
+
+
 def validate_resume(state, contract):
     require_resume(state)
     validate_weights(state, contract["variant"])
@@ -165,13 +171,18 @@ def validate_resume(state, contract):
     if state.get("reward_parameters") != contract.get("reward_parameters") and "reward_parameters" not in missing:
         missing.append("reward_parameters")
     if missing:
-        raise ValueError("Incompatible J2 full resume: " + ", ".join(missing))
+        details = ", ".join(missing)
+        if "source_hashes" in missing:
+            saved = state["contract"].get("source_hashes", {})
+            actual = contract["source_hashes"]
+            changed = sorted(k for k in saved.keys() | actual.keys() if saved.get(k) != actual.get(k))
+            details += " (" + ", ".join(changed) + ")"
+        raise ValueError("Incompatible J2 full resume: " + details)
     progress = state["progress"]
     traffic = state["next_traffic"]
     replay = state["replay"]
     steps = progress["steps"]
-    expected = {"strategy": TRAFFIC_STRATEGY, "seed": contract["traffic"]["seed"],
-                "episode_index": progress["episodes"]}
+    expected = episode_traffic(contract, progress["episodes"])
     if (traffic != expected or progress["episodes"] <= 0 or progress["episodes"] > steps
             or progress["warmup_steps"] != min(steps, contract["sac"]["learning_starts"])
             or replay["size"] != min(steps, contract["sac"]["replay_capacity"])
@@ -225,8 +236,7 @@ def resume_payload(trainer, replay, progress, contract, runtime, warmup, device,
         raise RuntimeError("Full checkpoint requires a settled episode boundary")
     return {**_training_payload(trainer, replay, progress, contract, runtime, warmup, device),
             "kind": "resume", "episode_boundary": True,
-            "next_traffic": {"strategy": TRAFFIC_STRATEGY, "seed": contract["traffic"]["seed"],
-                             "episode_index": progress["episodes"]}}
+            "next_traffic": episode_traffic(contract, progress["episodes"])}
 
 
 def final_snapshot_payload(trainer, replay, progress, contract, runtime, warmup, device, collector):

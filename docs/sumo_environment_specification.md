@@ -239,23 +239,11 @@ seed42 为探索轨迹，seed43/44 为独立需求和仿真随机种子。标准
 
 af3a8d 在 4090-2 使用冻结 seed44 背景，经临时 libsumo 适配器调用现有 `EmpiricalSingleEgoEnv` 的重置、路线规划和控制。三档的 Ego 分别于 100.1、100.1、200.1 s 在 O3 入网，识别相同的 O3→E75→E76→E77→D3 路线及 44 个 E1，返回 31×3 有限观测，随后各完成 100 步保持车道和零加速度控制。控制段内未出现碰撞和 Teleport。测试结束时 Ego 仍在 O3，完整任务另在档案 `592ccc` 中验证。
 
-`592ccc` 使用十组配对种子运行了三个基准，共 90 个回合。按 Easy、Medium、Hard 的顺序，Native 的成功数为 10/10、10/10、10/10，Zero Action 为 9/10、10/10、10/10，Random Action 为 1/10、1/10、1/10。Zero Action 成功回合均无主动换道，因 O3 至 D3 存在连续的 0 号车道。基准通过独立适配器加载 J2。仓库现有 MASAC 命令仍用于原 Antwerp 双 Ego 基线。
+`592ccc` 使用十组配对种子运行了三个基准，共 90 个回合。按 Easy、Medium、Hard 的顺序，Native 的成功数为 10/10、10/10、10/10，Zero Action 为 9/10、10/10、10/10，Random Action 为 1/10、1/10、1/10。Zero Action 成功回合均无主动换道，因 O3 至 D3 存在连续的 0 号车道。基准通过独立适配器加载 J2。旧 Antwerp 双 Ego 基线保存在历史分支 `exp/o3-d3-homogeneous-masac-v1` 的 `5597067`。
 
 ### 独立纵横向执行协议
 
-构造 `EmpiricalSingleEgoEnv(lateral_decision_interval_steps=5)` 可启用纵向 0.1 s、横向 0.5 s 的执行协议。显式传 `1` 时，每个活动步都有横向决策机会，同时使用同样的状态跟踪和去重规则。省略参数或传 `None` 时沿用原生产行为。横向阶段为 `active_steps % interval`，首个有效控制步为 0。非决策步或零横向意图仅提交该步的纵向指令。TraCI legacy 有效期仍为 E76/E77 的 4.0 s 和 E75/E78/E82 的 0.0 s。
-
-A/B 配对实验的 D0 配置复用 `LaneChangeRequest("uniform", 0.0)`，对 E75、E76、E77、E78、E82 统一传入 0.0 s。D4 对照用 `LaneChangeRequest()` 复现分路段有效期。两组均显式设 `lateral_decision_interval_steps=5`。
-
-```python
-from src.envs.control import LaneChangeRequest
-from src.envs.multi_ego_env import EmpiricalSingleEgoEnv
-
-env = EmpiricalSingleEgoEnv(
-    lateral_decision_interval_steps=5,
-    lane_change_request=LaneChangeRequest("uniform", 0.0),
-)
-```
+当前 J2 每 0.1 s 执行纵向控制，每 0.5 s 接受一次横向意图，首个有效控制步为 0。分路段有效期及 D0 为历史实验配置。
 
 D0 的请求包含提交 tick。后续时钟读数可以显示名义过期，同时保留正在执行的物理事件及其目标。旧实验和未显式指定有效期的调用继续使用 legacy。 配对验证 `b3681d` 的 E76 三个历史成功样本在 D0 下均启动横移，但未确认完成。近 D3 的五个历史成功样本中，D0 完成四个回 0。公共配置仍推荐 D4；D0 留作显式实验配置。
 
@@ -265,10 +253,10 @@ D0 的请求包含提交 tick。后续时钟读数可以显示名义过期，同
 
 #### A/B 公共运行入口
 
-`train_masac.py` 和 `evaluate_masac.py` 均支持同一组显式 J2 参数，用于无优化器的短程 rollout。示例命令如下，SUMO 输入使用已冻结的 Easy seed 44：
+独立入口 `python -B -m src.envs.j2_common` 用于无优化器的单 Ego 短程 rollout。示例命令如下，SUMO 输入使用已冻结的 Easy seed 44：
 
 ```bash
-python -B evaluate_masac.py \
+python -B -m src.envs.j2_common \
   --j2-config sumo_new/j2_statistical_v1/easy/Antwerp_J2_easy-s44.sumocfg \
   --j2-sumo-binary /path/to/sumo-1.18.0 \
   --j2-work-dir tmp/ai/j2-rollout --j2-rollout-steps 6
@@ -280,7 +268,7 @@ python -B evaluate_masac.py \
 
 J2 公共入口默认使用 `j2_async_obs_v1`。`reset()` 后及每次非终止 `step()` 后，`env.observation_snapshot()` 返回下一次动作对应的实时步号、仿真时间与只读 Actor / Critic 向量。两者的 `0:3` 均为沿路到 D3 入口的距离、当前主车道编号和速度，采用原始单位。D3 道路上的入口剩余距离为 0，查询失败抛出包含道路信息的错误。`3:93` 对 Actor 采用延迟周车，对 Critic 采用实时周车。Actor 的 `93:133` 是历史，`133` 是包年龄。实时横向控制状态位于 Actor `134:139` 和 Critic `93:98`，依次为偏移除以 1.6、横速除以 1.0、物理事件状态、名义有效请求方向、活动步阶段除以 5。物理事件使用 `−1/0/+1` 和 unknown `2`，名义仍有效的请求在映射未知时保留方向。观测布局独立于奖励配置。等待或终止时没有可用于新动作的成对快照。
 
-`src.agents.j2_darom_encoder.J2AsyncDAROMEncoder` 将五维实时控制状态接到融合层，年龄仍从索引 `133` 读取，融合输出 256 维。编码器加载 checkpoint 时验证 `observation_schema()` 中的版本及 Actor / Critic 字段布局。Python 构造 `J2CommonEnv(..., observation_version="legacy")` 可复现此前的 J2 策略输入。常规双 Ego 路径沿用旧布局。
+`src.agents.j2_darom_encoder.J2AsyncDAROMEncoder` 将五维实时控制状态接到融合层，年龄仍从索引 `133` 读取，融合输出 256 维。编码器加载 checkpoint 时验证 `observation_schema()` 中的版本及 Actor / Critic 字段布局。Python 构造 `J2CommonEnv(..., observation_version="legacy")` 可复现此前的 J2 策略输入。
 
 普通在途同向重复继续去重。若最新提交的重定向和原物理事件方向冲突，则再次改变意图时按当前主车道重新解析 R1 候选；相同道路上仍有效且目标和方向都相同的请求不重发。重定向过期不说明车辆已恢复原意图。映射未知时仍拒绝新请求并继续更新物理状态。
 
@@ -292,7 +280,9 @@ J2 公共入口默认使用 `j2_async_obs_v1`。`reset()` 后及每次非终止 
 
 外部预算或采集窗口截断保留动作后的真实 Actor/Critic 快照及下一横向掩码，允许 bootstrap，无额外超时扣分。真实任务终止优先于同一步的外部截断。
 
-`step-*.pt` 与 `checkpoint.pt` 保存评估权重。`resume-latest.pt` 保存完整训练状态，达到保存阈值后在下一次真实回合结束时发布。此时最后的转移与优化器更新已完成，下一回合尚未开始。以原子替换发布并保留 `resume-previous.pt`。`--resume` 严格校验架构、观测布局、动作与奖励／终止版本、SAC 配置、SUMO 及交通文件指纹、种子策略和源码哈希。续训使用独立输出目录并继承步数、优化次数和回合编号；`--steps` 指累计预算，`--additional-steps` 指在 checkpoint 之后追加的有效步数。当前交通策略重复使用所选冻结配置中的种子。
+`step-*.pt` 与 `checkpoint.pt` 保存评估权重。`resume-latest.pt` 保存完整训练状态，达到保存阈值后在下一次真实回合结束时发布。此时最后的转移与优化器更新已完成，下一回合尚未开始。以原子替换发布并保留 `resume-previous.pt`。`--resume` 严格校验架构、观测布局、动作与奖励／终止版本、SAC 配置、SUMO 及交通文件指纹、种子策略和源码哈希。续训使用独立输出目录并继承步数、优化次数和回合编号。`--steps` 指累计预算，`--additional-steps` 指在 checkpoint 之后追加的有效步数。
+
+训练复用冻结的路线与出发计划文件。每回合将 `--seed`（默认 42）加上已完成的回合数作为 SUMO 启动种子。逐步与回合日志记录实际 `traffic_seed`，续训文件记录下一回合的索引和种子。观测延迟和评估 SUMO 种子均沿用各自输入配置。旧固定交通种子策略的完整 checkpoint 须使用原训练版本续训。
 
 历史 J2 权重可用于兼容的确定性评估或 `--init-weights`，热启动建立新的 Q、优化器、Replay 与步数。只有匹配的 `resume` 文件能恢复旧 Replay。`checkpoints.jsonl` 记录写入和加载的字节数及耗时。
 

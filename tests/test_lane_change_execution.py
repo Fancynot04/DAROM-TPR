@@ -6,7 +6,7 @@ from unittest.mock import Mock
 import pytest
 
 from src.envs.control import EgoController
-from src.envs.multi_ego_env import EmpiricalSingleEgoEnv
+from src.envs.lane_change_execution import validate_lateral_interval
 from src.j2_historical_reward import REWARD_CONFIG, REWARD_PROTOCOL
 from src.rewards.masac import MASACRewards
 
@@ -72,7 +72,7 @@ def test_schedule_masks_only_lateral_and_keeps_step_acceleration(interval, expec
 @pytest.mark.parametrize("interval", [False, 0, 2, 5.0, "5"])
 def test_reject_unsupported_intervals(interval):
     with pytest.raises(ValueError, match="None, 1 or 5"):
-        EmpiricalSingleEgoEnv(lateral_decision_interval_steps=interval)
+        validate_lateral_interval(interval)
 
 
 def test_expiry_and_motion_remain_independent_across_the_lane_boundary():
