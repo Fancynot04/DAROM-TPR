@@ -8,6 +8,7 @@ import json
 from math import isfinite
 from pathlib import Path
 from time import perf_counter
+from types import SimpleNamespace
 
 import numpy as np
 import torch
@@ -16,8 +17,9 @@ from src.envs.j2_driving_evaluation import DrivingEvaluation, front_leader
 from src.envs.j2_driving_samples import EGO, _vehicle
 from src.envs.j2_learning import J2Collector, J2LearningEnv
 from src.experiment_tracking import sha256 as file_sha256
+from src.j2_checkpoint import read_checkpoint
 from src.j2_counterfactual_metrics import RouteStation, compare_window, delta
-from src.j2_training import load_policy, policy_action
+from src.j2_training import _make_env, _policy_from_checkpoint, _resolve_reward, policy_action
 
 
 HORIZONS = (5, 10, 15, 20, 30)
@@ -201,10 +203,17 @@ def event_links(intent, events, requests, maneuvers):
                                       if row["maneuver_id"] == candidate.get("maneuver_id")), None))
 
 
-def branch_run(case, output, binary, prefix, actor, treatment):
+def branch_run(case, output, binary, prefix, actor, treatment, checkpoint_environment=None):
     output.mkdir()
-    env = J2LearningEnv(case["config"], binary, output / "sumo", route_sha256=case.get("route_sha256"),
-                        driving_evaluation=DrivingEvaluation(output / "driving"))
+    driving = DrivingEvaluation(output / "driving")
+    if checkpoint_environment is None:
+        env = J2LearningEnv(case["config"], binary, output / "sumo", route_sha256=case.get("route_sha256"),
+                            driving_evaluation=driving)
+    else:
+        args = SimpleNamespace(config=case["config"], sumo_binary=binary, output=output,
+                               route_sha256=case.get("route_sha256"))
+        _resolve_reward(args, checkpoint_environment)
+        env = _make_env(args, driving_evaluation=driving)
     collector = J2Collector(env)
     extras, steps = {}, []
     prefix_evidence = sha256()
@@ -336,18 +345,25 @@ def run_pair(case, root, binary):
             or type(case["direction"]) is not int or abs(case["direction"]) != 1):
         raise ValueError(f"Invalid counterfactual case: {case}")
     prefix = read_prefix(Path(case["prefix"]), case["decision_step"])
+    checkpoint_environment = None
     if case.get("checkpoint"):
         checkpoint = Path(case["checkpoint"])
-        actor, _ = load_policy(checkpoint, "cpu", case.get("variant"))
+        state = read_checkpoint(checkpoint)
+        actor, _ = _policy_from_checkpoint(state, "cpu", case.get("variant"))
         policy = dict(name=f"deterministic_actor_{actor.variant}", checkpoint=str(checkpoint),
                       checkpoint_sha256=file_sha256(checkpoint), variant=actor.variant)
+        if case.get("checkpoint_environment"):
+            checkpoint_environment = {key: state[key] for key in ("reward_version", "reward_parameters") if key in state}
+            policy["checkpoint_environment"] = checkpoint_environment
     else:
+        if case.get("checkpoint_environment"):
+            raise ValueError("Counterfactual checkpoint environment requires a checkpoint")
         actor, policy = None, REFERENCE
     out = root / pair_id
     out.mkdir()
     print(f"started {pair_id} | {case['decision_step']} | {policy['name']}", flush=True)
-    lc, lc_evidence = branch_run(case, out / "lc", binary, prefix, actor, case["direction"])
-    keep, keep_evidence = branch_run(case, out / "keep", binary, prefix, actor, 0)
+    lc, lc_evidence = branch_run(case, out / "lc", binary, prefix, actor, case["direction"], checkpoint_environment)
+    keep, keep_evidence = branch_run(case, out / "keep", binary, prefix, actor, 0, checkpoint_environment)
     hashes = "prestate_hash", "prefix_replay_hash"
     prestate_match = (lc_evidence["prestate_hash"] is not None
                       and all(lc_evidence[key] == keep_evidence[key] for key in hashes))
@@ -358,7 +374,8 @@ def run_pair(case, root, binary):
     repeats = {}
     if case.get("repeat"):
         for name, treatment, evidence in (("lc", case["direction"], lc_evidence), ("keep", 0, keep_evidence)):
-            _, duplicate = branch_run(case, out / f"{name}-repeat", binary, prefix, actor, treatment)
+            _, duplicate = branch_run(case, out / f"{name}-repeat", binary, prefix, actor, treatment,
+                                      checkpoint_environment)
             repeats[name] = dict(match=all(evidence[key] == duplicate[key] for key in (*hashes, "branch_hash")),
                                  evidence=duplicate)
     eligible = not lc_evidence["split_reasons"] and not keep_evidence["split_reasons"]

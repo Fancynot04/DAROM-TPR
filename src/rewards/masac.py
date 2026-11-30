@@ -237,6 +237,9 @@ class MASACRewards:
             risk = max(risk, *self._following_risks(gap + min_gap, behind, ahead))
         return risk
 
+    def efficiency_reward(self, speed):
+        return self.protocol.efficiency_weight * min(1.0, speed / self.protocol.efficiency_reference_speed_mps)
+
     def before_step(self, conn, ego_id, control, *, execution=None):
         vehicle = conn.vehicle
         speed = (vehicle.getSpeed(ego_id) if any((
@@ -245,9 +248,7 @@ class MASACRewards:
         )) else 0.0)
         values = self.empty()
         if self.config.efficiency:
-            values["efficiency"] = self.protocol.efficiency_weight * min(
-                1.0, speed / self.protocol.efficiency_reference_speed_mps,
-            )
+            values["efficiency"] = self.efficiency_reward(speed)
         gap_risk = ttc_risk = 0.0
         rear_gap_risk = rear_ttc_risk = 0.0
         if self.config.following:

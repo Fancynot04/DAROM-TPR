@@ -11,8 +11,9 @@ from src.agents.j2_sac import J2SAC
 from src.envs.j2_learning import J2Collector, REWARD_VERSION, TERMINATION_VERSION
 from src.envs.multi_ego_env import EmpiricalSingleEgoEnv
 from src.envs.j2_observation import J2ObservationSnapshot
-from src.j2_checkpoint import (TRAFFIC_STRATEGY, capture_rng, evaluation_payload, read_checkpoint, require_resume,
-                               restore_rng, resume_payload, save_checkpoint, validate_resume, validate_weights)
+from src.j2_checkpoint import (TRAFFIC_STRATEGY, capture_rng, evaluation_payload, final_snapshot_payload,
+                               read_checkpoint, require_resume, restore_rng, resume_payload, save_checkpoint,
+                               validate_resume, validate_weights)
 
 
 def frame(step):
@@ -133,6 +134,34 @@ def test_budget_cutoff_preserves_real_successor_and_has_no_timeout_penalty():
     assert final.truncated and not final.terminated and final.reward == candidate.reward
     assert final.next_frame is candidate.next_frame and final.next_frame.lateral_mask
     assert not collector.budget_cutoff()
+
+
+def test_mid_episode_snapshot_keeps_replay_but_rejects_full_resume(tmp_path):
+    trainer = J2SAC("A")
+    replay = J2Replay(trainer.config.replay_capacity, 42)
+    replay.add(transition(4))
+    collector = J2Collector(SimpleNamespace(
+        terminations={"ego": False}, observation_snapshot=lambda: frame(6).observation,
+    ))
+    collector.pending = transition(5)
+    replay.add(collector.budget_cutoff()[0])
+    checkpoint = final_snapshot_payload(
+        trainer, replay, {"steps": 2, "episodes": 0}, {"train_seed": 42}, {}, np.random.default_rng(42), "cpu", collector,
+    )
+    path = tmp_path / "final-training.pt"
+    save_checkpoint(path, checkpoint)
+    state = read_checkpoint(path)
+    assert state["kind"] == "final_snapshot" and not state["episode_boundary"]
+    assert state["cutoff"] == {"episode_index": 0, "next_active_step": 6, "simulation_time_s": .6}
+    assert state["progress"]["steps"] == state["replay"]["size"] == 2
+    data = state["replay"]["data"]
+    assert data["truncated"].tolist() == [False, True]
+    assert data["terminated"].tolist() == [False, False]
+    assert float(data["reward"][-1]) == 5.
+    np.testing.assert_array_equal(data["next_actor_obs"][-1].numpy(), frame(6).observation.actor)
+    validate_weights(state, "A")
+    with pytest.raises(ValueError, match="episode-boundary resume"):
+        require_resume(state)
 
 
 @pytest.mark.parametrize("option", ["stalled_terminate", "stalled_shadow", "stalled_block_grace_s",

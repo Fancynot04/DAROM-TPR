@@ -187,7 +187,7 @@ class BonusSample:
 @dataclass
 class LinearSample:
     motion: PreparationMotion
-    distance_m: float
+    distance_m: float | None
     demand: int | None
 
 
@@ -374,6 +374,11 @@ class RoutePreparation:
         signed_demand = plan.signed_changes.get(position)
         return LinearSample(motion, remaining, abs(signed_demand) if signed_demand is not None else None)
 
+    def linear_factors(self, sample):
+        distance_factor = min(1.0, sample.distance_m / DEFAULT_LINEAR_PREPARATION_SETTINGS["distance_scale_m"])
+        readiness = {0: 1.0, 1: 0.5}.get(sample.demand, 0.0)
+        return readiness, distance_factor
+
     def after_linear(self, conn, ego_id, sample, unavailable_reason):
         after = None if unavailable_reason else self._motion(conn, ego_id)
         before = sample.motion
@@ -382,9 +387,8 @@ class RoutePreparation:
         if progress is not None and before.speed == after.speed == 0:
             progress = 0.0
         settings = DEFAULT_LINEAR_PREPARATION_SETTINGS
-        distance_factor = min(1.0, sample.distance_m / settings["distance_scale_m"])
         progress_factor = min(1.0, (progress or 0.0) / settings["reference_step_m"])
-        readiness = {0: 1.0, 1: 0.5}.get(sample.demand, 0.0)
+        readiness, distance_factor = self.linear_factors(sample)
         reward = settings["reward_scale"] * readiness * distance_factor * progress_factor
         self.step_info[ego_id] = {
             "mode": self.mode, "phase": "preparation", "time_s": before.time_s,
@@ -393,7 +397,8 @@ class RoutePreparation:
             "local_lane_changes": sample.demand, "remaining_distance_m": sample.distance_m,
             "readiness": readiness, "distance_factor": distance_factor,
             "progress_m": progress, "progress_factor": progress_factor, "reward": reward,
-            "unavailable_reason": unavailable_reason or ("unverified_progress" if progress is None else None),
+            "unavailable_reason": (unavailable_reason or ("unverified_distance" if sample.distance_m is None else None)
+                                   or ("unverified_progress" if progress is None else None)),
         }
         stats = self.diagnostics[ego_id]["phases"]["preparation"]
         stats["preparation_zone_steps"] += 1

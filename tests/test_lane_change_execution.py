@@ -7,6 +7,8 @@ import pytest
 
 from src.envs.control import EgoController
 from src.envs.multi_ego_env import EmpiricalSingleEgoEnv
+from src.j2_historical_reward import REWARD_CONFIG, REWARD_PROTOCOL
+from src.rewards.masac import MASACRewards
 
 
 class Rig:
@@ -148,6 +150,54 @@ def test_retarget_does_not_change_old_physics_until_a_reversal_is_observed():
     assert (reversal.event_id, reversal.related_request_id) == (old_event, redirect.request_id)
     assert rig.events("interrupted")[0].reason == "reversed"
     assert rig.state().physical_request.request_id == redirect.request_id
+
+
+def test_historical_risk_charges_only_the_peak_increment_of_each_physical_event(monkeypatch):
+    rig = Rig(interval=5)
+    rig.vehicle.getLeader.return_value = None
+    rig.vehicle.getFollower.return_value = ("", -1.)
+    rig.vehicle.getAcceleration.return_value = 0.
+    rewards = MASACRewards(REWARD_CONFIG, REWARD_PROTOCOL)
+    peaks = {1: .4, -1: .3}
+    monkeypatch.setattr(rewards, "lane_change_risk", lambda *args: peaks[args[2].direction])
+    execution = rig.control.execution
+
+    def tick(direction, offset, lateral_speed):
+        cursor = execution.event_count
+        intent = rig.apply(direction)
+        rewards.before_step(rig.conn, "ego", None, execution=execution)
+        rig.advance("E76", 1, offset, lateral_speed)
+        value = rewards.after_step(rig.conn, "ego", True, False, execution=execution,
+                                   execution_events=execution.events_since(cursor))
+        return intent, value["lane_change"]
+
+    first, penalty = tick(1, 0., 0.)
+    assert first.request_id and penalty == 0.
+    _, penalty = tick(1, .03, .3)
+    assert penalty == pytest.approx(-.2)
+    for i in range(2, 5):
+        off_cycle, penalty = tick(1, .03 * i, .3)
+        assert off_cycle.lateral_disposition == "off_cycle" and penalty == 0.
+    peaks[1] = .6
+    duplicate, penalty = tick(1, .15, .3)
+    assert duplicate.lateral_disposition == "duplicate_in_motion"
+    assert penalty == pytest.approx(-.1)
+    for i in range(6, 10):
+        assert tick(0, .03 * i, .3)[1] == 0.
+    redirect, penalty = tick(-1, .30, .3)
+    assert redirect.redirect_intent and penalty == 0.
+    assert execution.reward_change.request_id == first.request_id
+    _, penalty = tick(0, .28, -.2)
+    assert penalty == pytest.approx(-.15)
+    assert execution.reward_change.request_id == redirect.request_id
+    assert tick(0, .26, -.2)[1] == 0.
+
+    cursor = execution.event_count
+    execution.finish(1.3, "Collision")
+    rewards.finish_execution(execution.events_since(cursor))
+    interrupted = [event for event in rewards.lane_change_events if event["event"] == "interrupted"]
+    assert len({event["event_id"] for event in interrupted}) == 2
+    assert [event["cumulative_penalty"] for event in interrupted] == pytest.approx([-.3, -.15])
 
 
 def test_retarget_uses_existing_gate_and_preserves_old_request_when_blocked():

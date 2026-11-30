@@ -17,6 +17,8 @@ from src.envs.j2_common import EGO_ROUTE, VERSION
 from src.envs.j2_learning import REWARD_VERSION, TERMINATION_VERSION
 from src.envs.j2_observation import observation_schema
 from src.experiment_tracking import atomic_write, runtime_versions, sha256
+from src.j2_historical_reward import HISTORICAL_ENTRY_HASHES, HISTORICAL_REWARD_VERSION
+from src.j2_nonlinear_reward import NONLINEAR_COMPATIBLE_HASHES, NONLINEAR_REWARD_VERSION
 from src.j2_r0 import LEGACY_ENTRY_PREDECESSORS, POST_R0_ENTRY_HASHES, R0_VERSION
 from src.j2_speed_stalled import SPEED_STALLED_ENTRY_HASHES, SPEED_STALLED_VERSION
 
@@ -28,6 +30,12 @@ TRAFFIC_STRATEGY = "fixed_input_config_v1"
 ACTION_SEMANTICS = {"range": [-ACTION_SCALE, ACTION_SCALE], "lateral_period_steps": 5,
                     "replay": "longitudinal_and_period_masked_continuous_lateral_intent",
                     "log_density": "normalized_tanh_per_dimension"}
+
+# The two shared modules only gained override hooks. These are the frozen pre-candidate hashes.
+PRE_NONLINEAR_REWARD_HASHES = {
+    "src/envs/route_preparation.py": "88321ac328e73d856604bed81e1ef480b28b57806eb2adf4bffe7aa0e1a3bc0a",
+    "src/rewards/masac.py": "46cf181f450d126576fc7b4510ae3df7238df2376e8ff518689467edf93ca096",
+}
 
 
 def network_layout(variant):
@@ -66,14 +74,18 @@ def backend_contract(device):
             "cuda_matmul_tf32": torch.backends.cuda.matmul.allow_tf32, "cudnn_tf32": torch.backends.cudnn.allow_tf32}
 
 
-def training_contract(trainer, env, seed, checkpoint_every, device):
+def training_contract(trainer, env, seed, checkpoint_every, device, *, replay_final_only=False):
     runtime = env.j2_world.runtime
     tracker = env.reward_tracker
     reward_version = getattr(env, "reward_version", REWARD_VERSION)
     hashes = source_hashes()
-    reward_source = {R0_VERSION: "j2_r0.py", SPEED_STALLED_VERSION: "j2_speed_stalled.py"}.get(reward_version)
+    reward_source = {R0_VERSION: "j2_r0.py", SPEED_STALLED_VERSION: "j2_speed_stalled.py",
+                     HISTORICAL_REWARD_VERSION: "j2_historical_reward.py",
+                     NONLINEAR_REWARD_VERSION: "j2_nonlinear_reward.py"}.get(reward_version)
     if reward_source:
         hashes[f"src/{reward_source}"] = sha256(Path(__file__).with_name(reward_source))
+    if reward_version == NONLINEAR_REWARD_VERSION:
+        hashes["src/j2_historical_reward.py"] = sha256(Path(__file__).with_name("j2_historical_reward.py"))
     return {**model_contract(trainer.actor.variant), "sac": asdict(trainer.config), "train_seed": seed,
             "reward_version": reward_version, "reward_config": asdict(tracker.config),
             **({"reward_parameters": dict(env.reward_parameters)} if reward_source else {}),
@@ -89,7 +101,8 @@ def training_contract(trainer, env, seed, checkpoint_every, device):
                          "lane_change_request": env.lane_change_request.settings(), "target": "R1",
                          "decision_intent_history": env.decision_intent_history,
                          "delay_max_steps": env.delay_buffer.max_delay},
-            "scheduling": {"checkpoint_every": checkpoint_every, "online_evaluation": "disabled"},
+            "scheduling": {"checkpoint_every": checkpoint_every, "online_evaluation": "disabled",
+                           **({"replay_final_only": True} if replay_final_only else {})},
             "backend": backend_contract(device), "source_hashes": hashes}
 
 
@@ -110,7 +123,7 @@ def validate_weights(state, expected_variant=None):
         # Historical J2 evaluation checkpoints carry the same weights and observation layout.
         expected.pop("network_version")
         expected.pop("action_version")
-    elif version != CHECKPOINT_VERSION or state.get("kind") not in ("evaluation", "resume"):
+    elif version != CHECKPOINT_VERSION or state.get("kind") not in ("evaluation", "resume", "final_snapshot"):
         raise ValueError("Incompatible J2 checkpoint format")
     if any(state.get(key) != value for key, value in expected.items()):
         raise ValueError("Incompatible J2 checkpoint observation layout, network or action semantics")
@@ -131,10 +144,21 @@ def validate_resume(state, contract):
     version = contract["reward_version"]
     if "source_hashes" in missing and state.get("reward_version") == version:
         hashes = contract["source_hashes"]
-        if all(hashes.get(key) == value for key, value in SPEED_STALLED_ENTRY_HASHES.items()):
-            predecessors = {REWARD_VERSION: (*LEGACY_ENTRY_PREDECESSORS, POST_R0_ENTRY_HASHES),
-                            R0_VERSION: (POST_R0_ENTRY_HASHES,)}.get(version, ())
-            if any(state["contract"].get("source_hashes") == {**hashes, **prior} for prior in predecessors):
+        baseline = None
+        if all(hashes.get(key) == value for key, value in HISTORICAL_ENTRY_HASHES.items()):
+            baseline = hashes
+        elif version != NONLINEAR_REWARD_VERSION and all(
+            hashes.get(key) == value for key, value in NONLINEAR_COMPATIBLE_HASHES.items()
+        ):
+            baseline = {**hashes, **PRE_NONLINEAR_REWARD_HASHES, **HISTORICAL_ENTRY_HASHES}
+        if baseline is not None:
+            predecessors = {
+                REWARD_VERSION: (*LEGACY_ENTRY_PREDECESSORS, POST_R0_ENTRY_HASHES, SPEED_STALLED_ENTRY_HASHES),
+                R0_VERSION: (POST_R0_ENTRY_HASHES, SPEED_STALLED_ENTRY_HASHES),
+                SPEED_STALLED_VERSION: (SPEED_STALLED_ENTRY_HASHES,),
+            }.get(version, ())
+            if any(state["contract"].get("source_hashes") == {**baseline, **prior}
+                   for prior in ({}, *predecessors)):
                 missing.remove("source_hashes")
     missing += [key for key in ("reward_version", "termination_version", "sac", "train_seed")
                 if state.get(key) != contract[key] and key not in missing]
@@ -186,18 +210,40 @@ def evaluation_payload(trainer, progress, runtime, seed):
             "runtime": runtime, "train_seed": seed, "progress": dict(progress), "actor": trainer.actor.state_dict()}
 
 
+def _training_payload(trainer, replay, progress, contract, runtime, warmup, device):
+    return {**evaluation_payload(trainer, progress, runtime, contract["train_seed"]),
+            "contract": contract, "critic": trainer.critic.state_dict(),
+            "target_critic": trainer.target_critic.state_dict(), "alpha": float(trainer.log_alpha.detach().exp()),
+            "log_alpha": trainer.log_alpha.detach(), "replay": replay.state_dict(), "rng": capture_rng(warmup, device),
+            "optimizers": {name: getattr(trainer, f"{name}_optimizer").state_dict()
+                           for name in ("actor", "critic", "alpha")}}
+
+
 def resume_payload(trainer, replay, progress, contract, runtime, warmup, device, collector):
     if (collector.pending is not None or collector.env.observation_snapshot() is not None
             or not collector.env.terminations["ego"] or collector.env.terminal_reasons["ego"] is None):
         raise RuntimeError("Full checkpoint requires a settled episode boundary")
-    return {**evaluation_payload(trainer, progress, runtime, contract["train_seed"]), "kind": "resume",
-            "episode_boundary": True, "contract": contract, "critic": trainer.critic.state_dict(),
-            "target_critic": trainer.target_critic.state_dict(), "alpha": float(trainer.log_alpha.detach().exp()),
-            "log_alpha": trainer.log_alpha.detach(), "replay": replay.state_dict(), "rng": capture_rng(warmup, device),
+    return {**_training_payload(trainer, replay, progress, contract, runtime, warmup, device),
+            "kind": "resume", "episode_boundary": True,
             "next_traffic": {"strategy": TRAFFIC_STRATEGY, "seed": contract["traffic"]["seed"],
-                             "episode_index": progress["episodes"]},
-            "optimizers": {name: getattr(trainer, f"{name}_optimizer").state_dict()
-                           for name in ("actor", "critic", "alpha")}}
+                             "episode_index": progress["episodes"]}}
+
+
+def final_snapshot_payload(trainer, replay, progress, contract, runtime, warmup, device, collector):
+    env = collector.env
+    if env.terminations["ego"]:
+        return resume_payload(trainer, replay, progress, contract, runtime, warmup, device, collector)
+    frame = env.observation_snapshot()
+    if collector.pending is not None or frame is None or progress["steps"] <= 0:
+        raise RuntimeError("Final snapshot requires a flushed cutoff transition with a real successor")
+    slot = (replay.position - 1) % replay.capacity
+    if replay.data["terminated"][slot] or not replay.data["truncated"][slot]:
+        raise RuntimeError("Expected a truncated final transition at a mid-episode cutoff")
+    return {**_training_payload(trainer, replay, progress, contract, runtime, warmup, device),
+            "kind": "final_snapshot", "episode_boundary": False,
+            "cutoff": {"episode_index": progress["episodes"], "next_active_step": frame.active_step,
+                       "simulation_time_s": frame.simulation_time},
+            "resume_mode": "unavailable_without_live_sumo_state"}
 
 
 def restore_training(state, trainer, replay):

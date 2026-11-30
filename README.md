@@ -24,6 +24,10 @@ J2 单 Ego 的 A/B 公共执行层、观测、DAROM-GRU 编码器和周期掩码
 
 R0 通过 `--reward-version j2_reward_r0_v1 --time-cost-per-second <每秒成本>` 显式选择，逐步记录 `task`、`time` 和 `total`。新运行使用历史奖励时无需加参数。R0 完整续训校验奖励版本及时间成本。 [R0 计费和续训口径](docs/sumo_environment_specification.md#j2-r0-驾驶奖励)
 
+通过 `--reward-version j2_reward_2183b2_v1 --gamma 0.99` 使用历史 `2183b2` 个人奖励在当前单 Ego J2 上训练。使用 `--replay-final-only` 时，中间节点只保存评估模型，达到预算后将完整 Replay 和训练状态写入 `final-training.pt`。 [历史奖励与最终存档口径](docs/sumo_environment_specification.md#j2-历史个人奖励与最终-replay)
+
+`--reward-version j2_reward_nonlinear_v1 --gamma 0.99` 选择独立候选，采用平方速度奖励和 D3 入口前 400 m 的 Tanh 路线准备奖励。 [候选奖励与距离口径](docs/sumo_environment_specification.md#j2-非线性候选奖励)
+
 独立入口为 `python -B -m src.j2_training`，子命令为 `train` 和 `evaluate`。训练需要指定 `--variant A` 或 `--variant B`、`--steps`、冻结场景 `--config`、官方 SUMO 1.18.0 的 `--sumo-binary` 和新的 `--output` 目录。归档场景同时需要 `--route-sha256`。评估使用同样的场景参数和 `--checkpoint`，取对应 Actor 的确定性动作。输出包含逐步执行日志、训练更新日志、回合指标与 checkpoint。 [训练入口源码](src/j2_training.py)
 
 评估可加 `--driving-evaluation-window 2 3`，记录换道决策、请求、物理事件、单前车超车机动与逐步安全和路线证据。两个数分别为换道前后的速度统计窗口，单位为秒。结果写入 `<output>/driving/episode-*/`。 [数据字典与归因口径](docs/sumo_environment_specification.md#j2-驾驶行为评价)

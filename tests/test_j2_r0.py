@@ -7,7 +7,10 @@ from src.agents.j2_replay import DecisionFrame, J2Replay, Transition
 from src.agents.j2_sac import J2SAC
 from src.envs.j2_learning import J2Collector, REWARD_VERSION, TERMINATION_VERSION
 from src.envs.j2_observation import J2ObservationSnapshot
-from src.j2_checkpoint import TRAFFIC_STRATEGY, evaluation_payload, resume_payload, source_hashes, validate_resume
+from src.j2_checkpoint import (
+    PRE_NONLINEAR_REWARD_HASHES, TRAFFIC_STRATEGY, evaluation_payload, resume_payload, source_hashes, validate_resume,
+)
+from src.j2_historical_reward import HISTORICAL_ENTRY_HASHES
 from src.j2_r0 import PRE_R0_ENTRY_HASHES, R0Parameters, R0Rewards, R0_VERSION, components
 from src.j2_training import _resolve_reward
 
@@ -100,9 +103,10 @@ def test_reward_checkpoint_rejects_cross_version_and_cost(variant):
         validate_resume(old_state, contract)
     # Legacy-only migration accepts exactly the reviewed predecessor with other hashes intact.
     legacy["source_hashes"] = source_hashes()
-    prior = {**legacy, "source_hashes": {**legacy["source_hashes"], **PRE_R0_ENTRY_HASHES}}
-    old_state["contract"] = prior
-    validate_resume(old_state, legacy)
+    for entries in (HISTORICAL_ENTRY_HASHES, PRE_R0_ENTRY_HASHES):
+        prior = {**legacy, "source_hashes": {**legacy["source_hashes"], **PRE_NONLINEAR_REWARD_HASHES, **entries}}
+        old_state["contract"] = prior
+        validate_resume(old_state, legacy)
     with pytest.raises(ValueError, match="source_hashes"):
         validate_resume(old_state, {**legacy, "source_hashes": {**legacy["source_hashes"], "other": "changed"}})
 

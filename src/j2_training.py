@@ -18,8 +18,14 @@ from src.envs.j2_learning import J2Collector, J2LearningEnv, REWARD_VERSION
 from src.envs.j2_driving_evaluation import DrivingEvaluation
 from src.experiment_tracking import git_metadata, sha256
 from src.j2_checkpoint import (
-    evaluation_payload, read_checkpoint, require_resume, restore_rng, restore_training,
+    evaluation_payload, final_snapshot_payload, read_checkpoint, require_resume, restore_rng, restore_training,
     resume_payload, save_checkpoint, training_contract, validate_resume, validate_weights,
+)
+from src.j2_historical_reward import (
+    HISTORICAL_REWARD_PARAMETERS, HISTORICAL_REWARD_VERSION, J2HistoricalRewardEnv,
+)
+from src.j2_nonlinear_reward import (
+    NONLINEAR_REWARD_PARAMETERS, NONLINEAR_REWARD_VERSION, J2NonlinearRewardEnv,
 )
 from src.j2_r0 import J2R0Env, R0Parameters, R0_VERSION
 from src.j2_speed_stalled import J2SpeedStalledEnv, SPEED_STALLED_VERSION
@@ -145,6 +151,10 @@ def _make_env(args, *, driving_evaluation=None):
         driving_evaluation = DrivingEvaluation(args.output / "driving", *driving)
     if parameters is not None:
         env_type = J2R0Env
+    elif getattr(args, "reward_version", None) == HISTORICAL_REWARD_VERSION:
+        env_type = J2HistoricalRewardEnv
+    elif getattr(args, "reward_version", None) == NONLINEAR_REWARD_VERSION:
+        env_type = J2NonlinearRewardEnv
     elif getattr(args, "reward_version", None) == SPEED_STALLED_VERSION:
         env_type = J2SpeedStalledEnv
     else:
@@ -166,7 +176,14 @@ def _resolve_reward(args, checkpoint=None):
         if cost is None:
             raise ValueError("Fresh R0 requires --time-cost-per-second")
         args.r0_parameters = R0Parameters(cost)
-    elif version in (REWARD_VERSION, SPEED_STALLED_VERSION) and cost is None:
+    elif version in (REWARD_VERSION, SPEED_STALLED_VERSION, HISTORICAL_REWARD_VERSION,
+                     NONLINEAR_REWARD_VERSION) and cost is None:
+        if (version == saved.get("reward_version") == HISTORICAL_REWARD_VERSION
+                and saved.get("reward_parameters") != HISTORICAL_REWARD_PARAMETERS):
+            raise ValueError("Incompatible historical J2 reward parameters")
+        if (version == saved.get("reward_version") == NONLINEAR_REWARD_VERSION
+                and saved.get("reward_parameters") != NONLINEAR_REWARD_PARAMETERS):
+            raise ValueError("Incompatible nonlinear J2 reward parameters")
         args.r0_parameters = None
     else:
         raise ValueError("Time cost is only supported with the R0 reward version")
@@ -194,6 +211,10 @@ def _resolve_training(args, state):
         raise ValueError("Require a cumulative budget beyond the saved step and positive intervals")
     if args.pause_after_episode is not None and args.pause_after_episode <= (state["progress"]["episodes"] if args.resume else 0):
         raise ValueError("Pause episode must be beyond the completed episode count")
+    if getattr(args, "replay_final_only", None) is None:
+        args.replay_final_only = saved.get("scheduling", {}).get("replay_final_only", False)
+    if args.replay_final_only and args.pause_after_episode is not None:
+        raise ValueError("Final-only Replay requires reaching the requested step budget")
     values = {**asdict(J2SACConfig()), **saved.get("sac", {})}
     values.update({key: getattr(args, key) for key in values if getattr(args, key) is not None})
     allowed_gamma = (.99, .995) if getattr(args, "r0_parameters", None) is not None else (.99,)
@@ -298,7 +319,8 @@ def _run_training(args, trainer, replay, env, collector, rng, progress, contract
                     progress["episodes"] += 1
                     _accumulate_episode(progress, summary)
                 pause = real_boundary and progress["episodes"] == args.pause_after_episode
-                if real_boundary and (steps >= progress["next_resume_step"] or pause or steps == args.steps):
+                if (not args.replay_final_only and real_boundary
+                        and (steps >= progress["next_resume_step"] or pause or steps == args.steps)):
                     if steps >= progress["next_resume_step"]:
                         progress["next_resume_step"] = (steps // interval + 1) * interval
                     payload = resume_payload(trainer, replay, progress, contract, env.j2_world.runtime,
@@ -315,6 +337,15 @@ def _run_training(args, trainer, replay, env, collector, rng, progress, contract
 
         if committed != progress["steps"]:
             raise RuntimeError("J2 replay count differs from effective control steps")
+        if args.replay_final_only:
+            if committed != args.steps:
+                raise RuntimeError("Final-only Replay requires reaching the requested step budget")
+            progress["next_resume_step"] = (committed // interval + 1) * interval
+            payload = final_snapshot_payload(trainer, replay, progress, contract, env.j2_world.runtime,
+                                             rng, args.device, collector)
+            evidence = save_checkpoint(args.output / "final-training.pt", payload)
+            _append_json(checkpoint_log, dict(event="save_final_training", step=committed, kind=payload["kind"],
+                                              episode_boundary=payload["episode_boundary"], **evidence))
         _write_eval_checkpoint(args.output / "checkpoint.pt", trainer, progress, env, args.seed, checkpoint_log)
 
 
@@ -337,7 +368,8 @@ def train(args):
     env = _make_env(args)
     collector = J2Collector(env)
     try:
-        contract = training_contract(trainer, env, args.seed, args.checkpoint_every, args.device)
+        contract = training_contract(trainer, env, args.seed, args.checkpoint_every, args.device,
+                                     replay_final_only=args.replay_final_only)
         progress = _initial_progress(args.checkpoint_every)
         load_evidence = None
         if checkpoint_path:
@@ -402,7 +434,8 @@ def main():
         for option in ("config", "sumo-binary", "output"):
             command.add_argument(f"--{option}", type=Path, required=True)
         command.add_argument("--route-sha256")
-        command.add_argument("--reward-version", choices=(REWARD_VERSION, R0_VERSION, SPEED_STALLED_VERSION))
+        command.add_argument("--reward-version", choices=(REWARD_VERSION, R0_VERSION, SPEED_STALLED_VERSION,
+                                                          HISTORICAL_REWARD_VERSION, NONLINEAR_REWARD_VERSION))
         command.add_argument("--time-cost-per-second", type=float)
         command.add_argument("--device")
         command.add_argument("--torch-threads", type=int, help="Limit PyTorch intra-op CPU threads for this process")
@@ -423,6 +456,8 @@ def main():
             command.add_argument("--max-active-steps", type=int, help="Task time limit (default 2,500; smaller for diagnostics)")
             command.add_argument("--pause-after-episode", type=int, help="Exit after saving this completed episode")
             command.add_argument("--trace-resume", action="store_true", help="Log observations and replay sample slots")
+            command.add_argument("--replay-final-only", action=argparse.BooleanOptionalAction, default=None,
+                                 help="Save Replay and optimizer state only at the final step budget")
             command.add_argument("--source-manifest", type=Path, help="Verified source snapshot metadata for non-Git deployments")
             for key, value in asdict(J2SACConfig()).items():
                 command.add_argument("--" + key.replace("_", "-"), type=type(value))
