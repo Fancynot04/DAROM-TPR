@@ -58,27 +58,34 @@ class EffectivenessRecorder(DrivingRecorder):
         self.add_time_loss(env, self.post)
 
 
+def rollout(env, output, action_for, after_step=None):
+    collector = J2Collector(env)
+    collector.reset()
+    env._driving_recorder = EffectivenessRecorder(env.driving_evaluation, env)
+    log = EpisodeLog()
+    steps = 0
+    with (output / "steps.jsonl").open("w", encoding="utf-8") as stream:
+        while True:
+            frame = env.decision_frame()
+            result = collector.step(frame, action_for(frame))
+            steps += result.advanced
+            record = log.record(result, frame, 1, steps)
+            _append_json(stream, record)
+            if after_step:
+                after_step(frame, result, record)
+            if result.done:
+                return log, steps
+
+
 def run(args):
     checkpoint = read_checkpoint(args.checkpoint)
     _resolve_reward(args, checkpoint)
     actor, progress = _policy_from_checkpoint(checkpoint, args.device, args.variant)
     args.output.mkdir(parents=True, exist_ok=False)
     env = _make_env(args, driving_evaluation=DrivingEvaluation(args.output / "driving"))
-    collector = J2Collector(env)
-    log = EpisodeLog()
-    steps = 0
     try:
         record = evaluation_record(args, checkpoint, env)
-        collector.reset()
-        env._driving_recorder = EffectivenessRecorder(env.driving_evaluation, env)
-        with (args.output / "steps.jsonl").open("w", encoding="utf-8") as stream:
-            while True:
-                frame = env.decision_frame()
-                result = collector.step(frame, policy_action(actor, frame, args.device, deterministic=True))
-                steps += result.advanced
-                _append_json(stream, log.record(result, frame, 1, steps))
-                if result.done:
-                    break
+        log, steps = rollout(env, args.output, lambda frame: policy_action(actor, frame, args.device, deterministic=True))
         summary = dict(**record, variant=actor.variant, checkpoint=str(args.checkpoint.resolve()), progress=progress,
                        runtime=env.j2_world.runtime, **log.summary(env, 1, steps))
         if hasattr(env, "reward_parameters"):

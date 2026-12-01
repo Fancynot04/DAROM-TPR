@@ -133,3 +133,65 @@ python -B -m src.envs.statistical_background \
 | `66d0cf` | 公共观测和 DAROM-GRU 验证。110 项测试通过，A/B 在 1,927 个配对控制步的观测与命令一致 |
 | `174e0e` | A/B 周期掩码 SAC 冒烟。Easy 44001，每组 2,000 个控制步与 1,489 次优化更新 |
 | `7372df` | 任务终止与回合边界续训。A/B 各自恢复后的 180 个控制步和 90 次更新与连续运行一致 |
+
+### 单 Ego J2 行为克隆预训练
+
+该入口使用现有 J2Actor、139 维延迟观察和 First-Legal 执行器。规则专家
+`j2_route_headway_rule_v1` 读取实时车速、前车速度与间距、道路及规划车道。
+纵向请求取目标速度项和跟驰项中的较小值，再裁剪至 ±5 m/s²。横向在 E75
+的 0 车道请求向左合流，在其余允许换道的道路按路线所需方向请求。内部连接
+保持，由执行器独立处理有效期、去重和拒绝。SUMO-Native 基线自由运行，
+其轨迹档案缺少该执行器的动作前请求。每条专家样本单独记录规则输出、
+静态映射后的请求、决策 mask、标签有效性、执行反馈和回合结果。
+
+以下命令从 worktree 根执行。使用已归档的 Medium 单 Ego 输入目录、对应的
+`staged-inputs.json` 和 SUMO 1.18.0。每个输出目录须为新路径。
+`PY` 指向已安装项目依赖的 Python。归档输入目录下每个 seed 拥有独立路由。
+
+```bash
+base=/Users/arlikache/workplace/DAROM-TPR
+PY="$base/.venv/bin/python"
+traffic="$base/tmp/ai/j2-single-ego-full"
+binary="$base/tmp/ai/j2-async-protocol/local-build/sumo-1_18_0/bin/sumo"
+out=tmp/ai/bc-reproduce
+model=models_experiments/bc-reproduce-A
+case_run() {
+    local seed=$1 split=$2 dest=$3
+    shift 3
+    local hash
+    hash=$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["inputs/medium/"+sys.argv[2]+"/ego.rou.xml"])' "$traffic/staged-inputs.json" "$seed")
+    "$PY" -B -m src.j2_bc_rollout --config "$traffic/execution/inputs/medium/$seed/episode.sumocfg" \
+      --sumo-binary "$binary" --route-sha256 "$hash" --split "$split" --output "$out/$dest" "$@"
+}
+case_run 44001 train t1
+"$PY" -B -m src.j2_bc validate --train "$out/t1"
+case_run 44002 train t2
+case_run 44003 train t3
+case_run 44004 val v4
+"$PY" -B -m src.j2_bc validate --train "$out/t1" "$out/t2" "$out/t3" --val "$out/v4"
+"$PY" -B -m src.j2_bc train --train "$out/t1" "$out/t2" "$out/t3" --val "$out/v4" \
+  --variant A --seed 42 --epochs 8 --batch-size 128 --lambda-lat 1 --lc-weight 5 --output "$model"
+for seed in 44005 44006; do
+    case_run "$seed" eval "expert-$seed"
+    case_run "$seed" eval "actor-$seed" --checkpoint "$model/actor.pt"
+done
+```
+
+训练和验证按整回合隔离，并检查交通种子、路由哈希及开发集
+22001–22050。纵向 Huber 监督归一化请求。横向负对数似然使用已有高斯头经
+tanh 和静态合法域映射后的区间概率，按有效决策数归一化，左右样本可加权。
+编码器、GRU、策略 MLP 和均值头参与更新，两个维度的潜空间 log_std
+固定为 −1。评估采用确定性均值动作，奖励沿用 c5cc6f，折扣回报按每
+0.1 秒 0.999 单独统计。`samples.jsonl.gz` 和 `driving/` 可追溯到逐帧
+行为，`summary.json`、`effectiveness/` 和 `fit.json` 分别记录回合、
+物理事件及逐轮离线指标。混淆矩阵按真实类别分行，顺序为右、保持、左。
+
+后续 SAC 可在新建同 variant、启用 First-Legal 的训练器后，执行以下初始化。
+actor.pt 只包含 Actor 权重与接口元数据，SAC 的 Critic 和优化器使用新建状态。
+
+```python
+from src.j2_bc import load_actor
+bc_actor, metadata = load_actor("models_experiments/bc-reproduce-A/actor.pt")
+assert trainer.actor.variant == metadata["variant"]
+trainer.actor.load_state_dict(bc_actor.state_dict(), strict=True)
+```
