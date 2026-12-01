@@ -305,3 +305,65 @@ python -m src.j2_bc_event_audit --checkpoint <BC权重> --split val \
 普通 KEEP 40%、E75 合法等待 22%、LEFT 7%、RIGHT 1%、发起请求前 2 秒的准备 KEEP 15%、
 在途 KEEP 15%。同一请求 ID 的标签先均分事件权重再均分帧权重；准备状态沿用原 KEEP 标签。
 没有请求关联的重复方向标签不计入独立事件采样。验证保持自然分布。
+
+#### DAgger 学生状态采集与纵向恢复监督
+
+`j2_bc_rollout --split eval --checkpoint <BC2的actor.pt> --shadow-expert v2` 运行确定性学生，
+在每个动作前查询原版 V2。准备数据时以同一 seed、step 和仿真时间关联该回合的
+`diagnostic.jsonl.gz` 和 `driving/episode-*/trajectory.jsonl.gz`。由学生实际映射后请求重建每回合
+20×2 历史，按观测年龄核对 139 维 Actor 输入。合并日志保留完整的实际历史、当前和目标车道
+前后车间距/相对速度/TTC、活动请求、师生动作、执行反馈及终局。
+
+`inputs.json` 的 `episodes` 是逐回合列表，每项含 `source`（expert/student）、
+`role`（train/val）、`seed`、`route`（输入路由 SHA-256）、`path`、`samples_sha256`。
+学生回合另需驱动它的 `checkpoint_sha256`。原专家回合应为 V2 安全到达。顶层
+`excluded_seeds` 列出本实验全部评估种子及历史诊断种子。准备入口还单独检查固定集
+22001–22050、原留出 49001–49020、重复交通种子及重复路由。
+
+```bash
+python -B -m src.j2_dagger prepare --manifest inputs.json --output data
+python -B -m src.j2_dagger train --data data --init "$BC2_ACTOR" --updates 2400 \
+  --brake-weight 4 --output weights/Control
+python -B -m src.j2_dagger train --data data --init "$BC2_ACTOR" --updates 2400 \
+  --brake-weight 4 --include-student --output weights/DAgger4
+python -B -m src.j2_dagger train --data data --init "$BC2_ACTOR" --updates 2400 \
+  --brake-weight 1 --include-student --output weights/DAgger1
+```
+
+每次更新使用 192 条自然分布联合样本及 64 条单独的纵向分层样本。纵向分六类，依次识别
+关键制动（请求 ≤ −2 m/s²）、低速恢复（车速 <1 m/s 且请求 ≥+1 m/s²）、低速等待
+（车速 <1 m/s 且请求 ≤0）、E75_0 合流准备、合流后 E75/E76 以及其他驾驶。
+分层部分先在存在的类别间均分概率，再按回合内连续片段均分，最后在片段内均分。
+联合部分使用 raw 横向分布及原换道权重 5。新换道且加速的样本只能以联合样本被监督。
+对学生状态中的未知状态、无法核实的目标车道、危险加速和碰撞或紧急制动前最后 1 秒分别设置置信掩码；
+在 E75_0 没有执行中或同期换道请求时，符合当前匝道剩余停车距离条件的加速标签才可单独监督。
+置信度是相对于该仿真协议的筛选。验证保持各来源独立的自然回合分布。
+
+闭环 E75_0 低速恢复按独立事件统计。从低于 1 m/s 起，在 10 秒内达到并连续 10 步保持
+至少 5 m/s 计一次成功。离开 E75 后的速度仍可完成该事件。未恢复前反复低速只计一次。
+
+以新 Medium 种子的配置、路由文件和已验证的 SUMO 可执行文件为输入，单回合采集命令如下。
+独立闭环使用同一命令的配置、路由和权限，换成待测 checkpoint 并省略 `--shadow-expert v2`。
+
+```bash
+python -B -m src.j2_bc_rollout --split eval --expert v2 --shadow-expert v2 \
+  --config "$CASE/episode.sumocfg" --route-sha256 "$ROUTE_SHA256" \
+  --sumo-binary "$SUMO_BINARY" --checkpoint "$BC2_ACTOR" --output "$NEW_EPISODE"
+```
+
+可在包含 `data/manifest.json` 和四个压缩数组的数据目录旁，对任一导出的 Actor
+重新计算两套自然分布验证指标。输出的 MAE 单位为 m/s²，混淆矩阵按 RIGHT、KEEP、LEFT 排列。
+
+```bash
+python -B - "$ACTOR" <<'PYTHON'
+import json, sys
+from pathlib import Path
+from src.j2_bc import load_actor
+from src.j2_dagger import evaluate, load_data
+
+actor, _ = load_actor(Path(sys.argv[1]))
+metrics = {source: evaluate(actor, load_data(Path("data"), [source + "-val"]))
+           for source in ("expert", "student")}
+print(json.dumps(metrics, indent=2))
+PYTHON
+```
