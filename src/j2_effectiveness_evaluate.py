@@ -8,7 +8,10 @@ import torch
 
 from src.envs.j2_driving_evaluation import DrivingEvaluation, DrivingRecorder
 from src.envs.j2_learning import J2Collector
+from src.j2_driving_behavior import location
+from src.j2_implicit_reward import SplitDistance
 from src.j2_checkpoint import read_checkpoint
+from src.j2_first_evaluation import evaluate_episode
 from src.j2_lane_effectiveness import evaluate_archives, write
 from src.j2_training import (
     EpisodeLog, evaluation_record, _append_json, _make_env, _policy_from_checkpoint, _resolve_reward, policy_action,
@@ -25,8 +28,30 @@ class EffectivenessRecorder(DrivingRecorder):
             frame["ego"]["time_loss_s"] = value if isfinite(value) and value >= 0 else None
 
     def __init__(self, config, env):
+        self.split_distance = SplitDistance(env.lane_network, env.route_lane_plans["ego"])
         super().__init__(config, env)
         self.add_time_loss(env, self.frames[0])
+
+    def _append(self, frame, env, updates):
+        ego = frame["ego"]
+        if ego:
+            key = ego["route_index"], ego["lane_id"]
+            distance = (self.split_distance.remaining(*key, ego["lane_position_m"])
+                        if key in self.split_distance.start else None)
+            ego.update(location(ego, distance))
+        super()._append(frame, env, updates)
+
+    def finish(self, reason, time=None):
+        if not self.frames:
+            return
+        for event in self.events.values():
+            owner = next(link["request_id"] for link in event["request_links"] if link["relation"] == "physical_owner")
+            event["decision"] = location(self.frames[self.requests[owner]["decision_frame"]]["ego"])
+            event["stage"] = event["decision"]["stage"]
+            event["onset"] = location(self.frames[event["first_frame"]]["ego"])
+            event["completion"] = (location(self.frames[event["last_frame"]]["ego"])
+                                   if event["event_status"] == "completed" and not event["unknown_reason"] else None)
+        super().finish(reason, time)
 
     def after_simulation(self, env, collisions, arrivals, emergency_stops):
         super().after_simulation(env, collisions, arrivals, emergency_stops)
@@ -61,9 +86,16 @@ def run(args):
         write(args.output / "summary.json", summary)
     finally:
         env.close()
-    metrics = evaluate_archives(args.output / "effectiveness", episode_roots=(args.output / "driving",))
+    first = evaluate_episode(args.output, args.output / "first",
+                             execute=getattr(args, "counterfactual", False),
+                             limit=getattr(args, "counterfactual_limit", None), binary=args.sumo_binary)
+    metrics = evaluate_archives(args.output / "effectiveness", episode_roots=(args.output / "driving",),
+                                pair_roots=(args.output / "first" / "pairs",))
+    metrics["episodes"]["effective_lane_changes"] = first["summary"]
+    metrics["first_report"] = "first/report.json"
+    metrics["counterfactual"] = first["attempts"]
+    write(args.output / "effectiveness" / "summary.json", metrics)
     print(f"J2 {actor.variant} effectiveness | {summary['terminal_reason']} | steps={steps}", flush=True)
-
 
     return summary, metrics
 
@@ -75,6 +107,9 @@ def main():
     parser.add_argument("--route-sha256")
     parser.add_argument("--source-manifest", type=Path)
     parser.add_argument("--variant", choices=("A", "B"))
+    parser.add_argument("--legal-actions", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--counterfactual", action="store_true", help="Replay eligible observed LC decisions")
+    parser.add_argument("--counterfactual-limit", type=int, help="Maximum new pairs per episode")
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--torch-threads", type=int)
     args = parser.parse_args()

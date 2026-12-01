@@ -17,6 +17,7 @@ from src.envs.j2_common import EGO_ROUTE, VERSION
 from src.envs.j2_learning import REWARD_VERSION, TERMINATION_VERSION
 from src.envs.j2_observation import observation_schema
 from src.experiment_tracking import atomic_write, runtime_versions, sha256
+from src.j2_first_legal import ACTION_VERSION as LEGAL_ACTION_VERSION, PRE_LEGAL_HASHES, REVIEWED_ENTRY_HASHES
 from src.j2_historical_reward import HISTORICAL_ENTRY_HASHES, HISTORICAL_REWARD_VERSION
 from src.j2_implicit_reward import IMPLICIT_REWARD_VERSION
 from src.j2_nonlinear_reward import NONLINEAR_COMPATIBLE_HASHES, NONLINEAR_REWARD_VERSION
@@ -46,9 +47,10 @@ def network_layout(variant):
             "twin_q": [100, 256, 256, 1]}
 
 
-def model_contract(variant):
+def model_contract(variant, legal=False):
     return {"variant": variant, "network_version": NETWORK_VERSION, "networks": network_layout(variant),
-            "observation": observation_schema(), "action_version": ACTION_VERSION, "action_semantics": ACTION_SEMANTICS}
+            "observation": observation_schema(), "action_version": LEGAL_ACTION_VERSION if legal else ACTION_VERSION, "action_semantics":
+            {**ACTION_SEMANTICS, "lateral_mapping": LEGAL_ACTION_VERSION} if legal else ACTION_SEMANTICS}
 
 
 def source_hashes():
@@ -90,7 +92,10 @@ def training_contract(trainer, env, seed, checkpoint_every, device, *, replay_fi
         hashes["src/j2_nonlinear_reward.py"] = sha256(Path(__file__).with_name("j2_nonlinear_reward.py"))
     if reward_version in (NONLINEAR_REWARD_VERSION, IMPLICIT_REWARD_VERSION):
         hashes["src/j2_historical_reward.py"] = sha256(Path(__file__).with_name("j2_historical_reward.py"))
-    return {**model_contract(trainer.actor.variant), "sac": asdict(trainer.config), "train_seed": seed,
+    legal = runtime.get("action_version") == LEGAL_ACTION_VERSION
+    if legal:
+        hashes["src/j2_first_legal.py"] = sha256(Path(__file__).with_name("j2_first_legal.py"))
+    return {**model_contract(trainer.actor.variant, legal), "sac": asdict(trainer.config), "train_seed": seed,
             "reward_version": reward_version, "reward_config": asdict(tracker.config),
             **({"reward_parameters": dict(env.reward_parameters)} if reward_source else {}),
             "reward_protocol": asdict(tracker.protocol),
@@ -122,7 +127,7 @@ def validate_weights(state, expected_variant=None):
     version = state.get("version")
     if variant not in ("A", "B") or (expected_variant is not None and expected_variant != variant):
         raise ValueError("Incompatible J2 checkpoint variant")
-    expected = model_contract(variant)
+    expected = model_contract(variant, state.get("action_version") == LEGAL_ACTION_VERSION)
     if version == 1 and "kind" not in state:
         # Historical J2 evaluation checkpoints carry the same weights and observation layout.
         expected.pop("network_version")
@@ -154,7 +159,12 @@ def validate_resume(state, contract):
     version = contract["reward_version"]
     if "source_hashes" in missing and state.get("reward_version") == version:
         hashes = contract["source_hashes"]
-        if version != IMPLICIT_REWARD_VERSION:
+        if (contract.get("action_version") == ACTION_VERSION
+                and all(hashes.get(key) == value for key, value in REVIEWED_ENTRY_HASHES.items())):
+            hashes = {**hashes, **PRE_LEGAL_HASHES}
+            if state["contract"].get("source_hashes") == hashes:
+                missing.remove("source_hashes")
+        if "source_hashes" in missing and version != IMPLICIT_REWARD_VERSION:
             from src.j2_implicit_reward import ENTRY_HASHES, PREVIOUS_ENTRY_HASHES
             if all(hashes.get(key) == value for key, value in ENTRY_HASHES.items()):
                 previous = {**hashes, **PREVIOUS_ENTRY_HASHES}
@@ -167,7 +177,7 @@ def validate_resume(state, contract):
             hashes.get(key) == value for key, value in NONLINEAR_COMPATIBLE_HASHES.items()
         ):
             baseline = {**hashes, **PRE_NONLINEAR_REWARD_HASHES, **HISTORICAL_ENTRY_HASHES}
-        if baseline is not None:
+        if baseline is not None and "source_hashes" in missing:
             predecessors = {
                 REWARD_VERSION: (*LEGACY_ENTRY_PREDECESSORS, POST_R0_ENTRY_HASHES, SPEED_STALLED_ENTRY_HASHES),
                 R0_VERSION: (POST_R0_ENTRY_HASHES, SPEED_STALLED_ENTRY_HASHES),
@@ -224,7 +234,8 @@ def restore_rng(state, warmup, device):
 
 def evaluation_payload(trainer, progress, runtime, seed):
     reward_version = runtime.get("reward_version", REWARD_VERSION)
-    return {"version": CHECKPOINT_VERSION, "kind": "evaluation", **model_contract(trainer.actor.variant),
+    contract = model_contract(trainer.actor.variant, runtime.get("action_version") == LEGAL_ACTION_VERSION)
+    return {"version": CHECKPOINT_VERSION, "kind": "evaluation", **contract,
             "sac": asdict(trainer.config), "reward_version": reward_version,
             "termination_version": runtime.get("termination_version", TERMINATION_VERSION),
             **({"reward_parameters": dict(runtime["reward_parameters"])} if "reward_parameters" in runtime else {}),

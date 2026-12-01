@@ -54,12 +54,21 @@ class J2SAC:
         self.critic_optimizer = torch.optim.Adam(self.critic.parameters(), lr=config.learning_rate)
         self.alpha_optimizer = torch.optim.Adam([self.log_alpha], lr=config.learning_rate)
 
+    def _policy_sample(self, obs, mask, bounds):
+        if bounds is None:
+            return self.actor(obs, mask), mask
+        from src.j2_first_legal import map_sample
+        active = mask & (bounds[:, 1] > bounds[:, 0])
+        return map_sample(self.actor(obs, active), active, bounds), active
+
     @torch.no_grad()
     def td_target(self, batch):
         target = batch["reward"].clone()
         bootstrap = ~batch["terminated"]
         if bootstrap.any():
-            sample = self.actor(batch["next_actor_obs"][bootstrap], batch["next_lateral_mask"][bootstrap])
+            bounds = batch.get("next_bounds")
+            sample, _ = self._policy_sample(batch["next_actor_obs"][bootstrap], batch["next_lateral_mask"][bootstrap],
+                                            bounds[bootstrap] if bounds is not None else None)
             q1, q2 = self.target_critic(batch["next_critic_obs"][bootstrap], sample.action)
             target[bootstrap] += self.config.gamma * (torch.minimum(q1, q2) - self.log_alpha.exp() * sample.log_prob)
         return target
@@ -81,7 +90,7 @@ class J2SAC:
 
         self.critic.requires_grad_(False)
         try:
-            sample = self.actor(batch["actor_obs"], mask)
+            sample, active = self._policy_sample(batch["actor_obs"], mask, batch.get("bounds"))
             policy_q1, policy_q2 = self.critic(batch["critic_obs"], sample.action)
             actor_loss = (self.log_alpha.detach().exp() * sample.log_prob - torch.minimum(policy_q1, policy_q2)).mean()
             actor_grad = _backward(actor_loss, self.actor_optimizer, self.actor.parameters(), 10.0)
@@ -92,11 +101,11 @@ class J2SAC:
             self.critic.requires_grad_(True)
 
         with torch.no_grad():
-            entropy_sample = self.actor(batch["actor_obs"], mask)
-        alpha_loss = temperature_loss(self.log_alpha, entropy_sample.log_prob, mask)
+            entropy_sample, active = self._policy_sample(batch["actor_obs"], mask, batch.get("bounds"))
+        alpha_loss = temperature_loss(self.log_alpha, entropy_sample.log_prob, active)
         alpha_grad = _backward(alpha_loss, self.alpha_optimizer, [self.log_alpha], float("inf"))
         self.alpha_optimizer.step()
-        lat_count = int(mask.sum())
+        lat_count = int(active.sum())
         lon_log_prob = float(entropy_sample.log_prob_by_dim[:, 0].mean())
         lat_log_prob = float(entropy_sample.log_prob_by_dim[:, 1].sum()) / lat_count if lat_count else None
         alpha = float(self.log_alpha.detach().exp())

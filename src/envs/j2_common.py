@@ -134,6 +134,9 @@ class J2CommonWorld(SumoWorld):
         command = [str(self.binary), "-c", str(self.config), "--net-file", str(self.net_file),
                    "--route-files", str(self.route_file), "--additional-files", str(additional),
                    "--seed", str(self.seed), "--no-step-log", "true"]
+        if self.lanechange_output is not None:
+            command.extend(["--lanechange-output", str(self.lanechange_output),
+                            "--lanechange-output.started", "true", "--lanechange-output.ended", "true"])
         traci.start(command, label=self.label)
         self.conn = traci.getConnection(self.label)
         try:

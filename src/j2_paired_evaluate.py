@@ -11,6 +11,7 @@ from xml.etree import ElementTree
 import torch
 
 from src.experiment_tracking import atomic_json, sha256
+from src.j2_first_evaluation import summarize
 from src.j2_checkpoint import read_checkpoint, validate_weights
 from src.j2_effectiveness_evaluate import run as evaluate
 from src.envs.j2_common import FROZEN, WARMUP
@@ -70,6 +71,7 @@ def group_row(rows):
                 timeout_n=reasons["Timeout"], other_terminal_n=n-sum(reasons[k] for k in
                 ("Arrived", "Collision", "Missed Exit", "Timeout")), arrival_rate=len(arrived)/n if n else None,
                 collision_rate=reasons["Collision"]/n if n else None,
+                missed_exit_rate=reasons["Missed Exit"]/n if n else None,
                 emergency_stop_n=sum(r["emergency_stop"] for r in full),
                 ttc_observed_episode_n=len(ttc), mean_episode_min_same_lane_ttc_s=mean(ttc) if ttc else None,
                 mean_episode_speed_mps=mean(r["mean_speed_mps"] for r in full) if full else None,
@@ -80,11 +82,32 @@ def group_row(rows):
                 effectiveness_version=rows[0]["effectiveness_version"])
 
 
+def common_arrivals(rows):
+    pairs = {}
+    for row in rows:
+        pairs.setdefault((row["tier"], row["seed"]), {})[row["variant"]] = row
+    result = {}
+    for tier in dict.fromkeys(row["tier"] for row in rows):
+        matched = []
+        for (group, seed), pair in pairs.items():
+            if group != tier or any(pair[v]["terminal"] != "Arrived" for v in ("A", "B")):
+                continue
+            matched.append({"seed": seed, **{
+                metric: pair["B"][metric] - pair["A"][metric]
+                for metric in ("mean_speed_mps", "travel_time_s")
+            }})
+        result[tier] = {"count": len(matched), "per_seed_B_minus_A": matched,
+                        "mean_B_minus_A": {k: mean(r[k] for r in matched) if matched else None
+                                           for k in ("mean_speed_mps", "travel_time_s")}}
+    return result
+
+
 def write_csv(path, rows):
     with path.open("x", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(stream, fieldnames=rows[0])
         writer.writeheader()
-        writer.writerows(rows)
+        for row in rows:
+            writer.writerow({k: "N/A" if v is None and k.endswith("_rate") else v for k, v in row.items()})
 
 
 def run(args):
@@ -108,7 +131,10 @@ def run(args):
             dest = args.output / f"case-{index:04d}" / variant
             result, metrics = evaluate(argparse.Namespace(config=Path(case["config"]), output=dest,
                 sumo_binary=args.sumo_binary, checkpoint=Path(model["path"]), variant=variant, device=args.device,
-                source_manifest=args.source_manifest, route_sha256=case["input_route_sha256"]))
+                source_manifest=args.source_manifest, route_sha256=case["input_route_sha256"],
+                legal_actions=getattr(args, "legal_actions", None),
+                counterfactual=getattr(args, "counterfactual", False),
+                counterfactual_limit=getattr(args, "counterfactual_limit", None)))
             if evaluation_source is not None and result["evaluation_source"] != evaluation_source:
                 raise ValueError("Evaluation source changed during the paired run")
             evaluation_source = result["evaluation_source"]
@@ -119,12 +145,23 @@ def run(args):
             conditions = [runtime[k] for k in ("route_sha256", "net_sha256", "binary_sha256")]
             conditions.extend(result[k] for k in ("evaluation_max_active_steps", "evaluation_reward_version",
                               "evaluation_reward_parameters", "evaluation_termination_version"))
+            conditions.append(result.get("evaluation_legal_actions"))
             if previous is not None and previous != conditions:
                 raise ValueError("A/B evaluation conditions differ")
             previous = conditions
             samples.append(sample_row(case, result, metrics, dest))
     groups = [group_row([r for r in samples if r["tier"] == tier and r["variant"] == variant])
               for tier in dict.fromkeys(c["tier"] for c in cases) for variant in models]
+    for group in groups:
+        selected = [r for r in samples if r["variant"] == group["variant"] and r["tier"] == group["tier"]]
+        reports = [json.loads((Path(r["summary"]).parent / "first" / "report.json").read_text()) for r in selected]
+        totals = summarize([event for r in reports for event in r["events"]],
+                           [passage for r in reports for passage in r["transitions"]],
+                           [attempt for r in reports for attempt in r["attempts"]],
+                           sum(r["summary"]["requested"] for r in reports),
+                           sum(r["summary"]["submitted"] for r in reports))
+        atomic_json(args.output / f"first-{group['tier']}-{group['variant']}.json", totals)
+    atomic_json(args.output / "common-arrivals.json", common_arrivals(samples))
     write_csv(args.output / "samples.csv", samples)
     write_csv(args.output / "summary.csv", groups)
 
@@ -133,6 +170,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ("checkpoint-a", "checkpoint-b", "cases", "sumo-binary", "output"):
         parser.add_argument("--" + option, type=Path, required=True)
+    parser.add_argument("--legal-actions", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--counterfactual", action="store_true")
+    parser.add_argument("--counterfactual-limit", type=int, help="Maximum new pairs per policy per episode")
     parser.add_argument("--source-manifest", type=Path)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--torch-threads", type=int)

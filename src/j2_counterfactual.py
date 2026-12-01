@@ -210,7 +210,7 @@ def branch_run(case, output, binary, prefix, actor, treatment, checkpoint_enviro
         env = J2LearningEnv(case["config"], binary, output / "sumo", route_sha256=case.get("route_sha256"),
                             driving_evaluation=driving)
     else:
-        args = SimpleNamespace(config=case["config"], sumo_binary=binary, output=output,
+        args = SimpleNamespace(legal_actions=case.get("legal_actions"), config=case["config"], sumo_binary=binary, output=output,
                                route_sha256=case.get("route_sha256"))
         _resolve_reward(args, checkpoint_environment)
         env = _make_env(args, driving_evaluation=driving)
@@ -352,8 +352,8 @@ def run_pair(case, root, binary):
         actor, _ = _policy_from_checkpoint(state, "cpu", case.get("variant"))
         policy = dict(name=f"deterministic_actor_{actor.variant}", checkpoint=str(checkpoint),
                       checkpoint_sha256=file_sha256(checkpoint), variant=actor.variant)
-        if case.get("checkpoint_environment"):
-            checkpoint_environment = {key: state[key] for key in ("reward_version", "reward_parameters") if key in state}
+        if case.get("checkpoint_environment") or state.get("action_semantics", {}).get("lateral_mapping"):
+            checkpoint_environment = {key: state[key] for key in ("reward_version", "reward_parameters", "action_version") if key in state}
             policy["checkpoint_environment"] = checkpoint_environment
     else:
         if case.get("checkpoint_environment"):

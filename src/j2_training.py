@@ -15,6 +15,7 @@ import torch
 from src.agents.j2_policy import ACTION_SCALE, POLICY_WIDTHS, J2Actor
 from src.agents.j2_replay import J2Replay
 from src.agents.j2_sac import J2SAC, J2SACConfig
+from src.envs.control import parse_action
 from src.envs.j2_learning import J2Collector, J2LearningEnv, REWARD_VERSION, TERMINATION_VERSION
 from src.envs.j2_driving_evaluation import DrivingEvaluation
 from src.experiment_tracking import git_metadata, sha256
@@ -23,6 +24,7 @@ from src.j2_checkpoint import (
     restore_rng, restore_training, resume_payload, save_checkpoint, training_contract, validate_resume,
     validate_weights,
 )
+from src.j2_first_legal import ACTION_VERSION as LEGAL_ACTION_VERSION, FirstLegalEnv, LegalFrame, LegalReplay, map_proposal
 from src.j2_historical_reward import (
     HISTORICAL_REWARD_PARAMETERS, HISTORICAL_REWARD_VERSION, J2HistoricalRewardEnv,
 )
@@ -70,7 +72,8 @@ def _training_source(manifest):
 def policy_action(actor, frame, device, *, deterministic):
     observation = torch.tensor(frame.observation.actor, device=device).unsqueeze(0)
     mask = torch.tensor([frame.lateral_mask], device=device, dtype=torch.bool)
-    return actor(observation, mask, deterministic=deterministic).raw_action[0].cpu().numpy()
+    action = actor(observation, mask, deterministic=deterministic).raw_action[0].cpu().numpy()
+    return map_proposal(frame, action) if isinstance(frame, LegalFrame) else action
 
 
 def warmup_action(rng, frame):
@@ -78,7 +81,7 @@ def warmup_action(rng, frame):
     action[0] = rng.uniform(-ACTION_SCALE, ACTION_SCALE)
     if frame.lateral_mask:
         action[1] = rng.uniform(-ACTION_SCALE, ACTION_SCALE)
-    return action
+    return map_proposal(frame, action) if isinstance(frame, LegalFrame) else action
 
 
 class EpisodeLog:
@@ -90,6 +93,7 @@ class EpisodeLog:
         self.reason = None
         self.speed_sum = 0.0
         self.action_values = [[], []]
+        self.legal_before = []
         self.pre_step_terminal = 0
         self.stopped_steps = self.low_speed_steps = self.low_speed_run = self.longest_low_speed_run = 0
 
@@ -110,6 +114,15 @@ class EpisodeLog:
             self.action_values[0].append(step.action[0])
             if frame.lateral_mask:
                 self.action_values[1].append(step.action[1])
+                if isinstance(frame, LegalFrame):
+                    self.legal_before.append(frame.mapping_log["before"])
+                    lo, hi = frame.bounds
+                    for stage in ("before", "after"):
+                        direction = parse_action((0., frame.mapping_log[stage]))[1]
+                        label = {-1: "right", 0: "keep", 1: "left"}[direction]
+                        self.counts[f"{stage}_{label}"] += 1
+                        illegal = (direction < 0 and lo != -ACTION_SCALE) or (direction > 0 and hi != ACTION_SCALE)
+                        self.counts[f"{stage}_static_illegal"] += int(illegal)
                 disposition = intent["disposition"]
                 self.counts[f"intent_{disposition}"] += 1
                 self.counts["requested"] += bool(intent["actor_direction"])
@@ -123,6 +136,7 @@ class EpisodeLog:
         return {"episode": episode, "control_step": global_step, "agent_step": frame.observation.active_step,
                 "time": frame.observation.simulation_time, "lateral_mask": frame.lateral_mask,
                 "raw_action": step.raw_action.tolist(), "effective_action": step.action.tolist() if step.advanced else None,
+                **({"legal_mapping": frame.mapping_log} if isinstance(frame, LegalFrame) else {}),
                 "reward": step.reward, "terminal_reason": self.reason, "pre_step_terminal": not step.advanced,
                 **({"implicit_reward_state": step.info["implicit_reward_state"]}
                    if "implicit_reward_state" in step.info else {}),
@@ -144,6 +158,13 @@ class EpisodeLog:
                 "mean_speed_mps": self.speed_sum / self.steps, "counts": dict(self.counts),
                 "stopped_time_s": self.stopped_steps * .1, "low_speed_time_s": self.low_speed_steps * .1,
                 "longest_low_speed_s": self.longest_low_speed_run * .1,
+                **({"legal_mapping": {
+                    "before_mean": float(np.mean(self.legal_before)), "before_std": float(np.std(self.legal_before)),
+                    **{stage + "_illegal_per_nonzero": (
+                        self.counts[stage + "_static_illegal"] / n if n else None)
+                       for stage in ("before", "after")
+                       for n in [self.counts[stage + "_left"] + self.counts[stage + "_right"]]}
+                }} if self.legal_before else {}),
                 "action_distribution": {
                     name: dict(mean=float(np.mean(values)), std=float(np.std(values)),
                                min=float(min(values)), max=float(max(values)), count=len(values)) if values else None
@@ -161,7 +182,7 @@ def _make_env(args, *, driving_evaluation=None, allow_sumo_seed_override=False):
     elif getattr(args, "reward_version", None) == HISTORICAL_REWARD_VERSION:
         env_type = J2HistoricalRewardEnv
     elif getattr(args, "reward_version", None) == IMPLICIT_REWARD_VERSION:
-        env_type = J2ImplicitRewardEnv
+        env_type = FirstLegalEnv if getattr(args, "legal_actions", False) else J2ImplicitRewardEnv
     elif getattr(args, "reward_version", None) == NONLINEAR_REWARD_VERSION:
         env_type = J2NonlinearRewardEnv
     elif getattr(args, "reward_version", None) == SPEED_STALLED_VERSION:
@@ -178,6 +199,13 @@ def _resolve_reward(args, checkpoint=None):
     saved = checkpoint or {}
     version = getattr(args, "reward_version", None) or saved.get("reward_version", REWARD_VERSION)
     cost = getattr(args, "time_cost_per_second", None)
+    saved_legal = saved.get("action_version") == LEGAL_ACTION_VERSION
+    if getattr(args, "legal_actions", None) is None:
+        args.legal_actions = saved_legal
+    if args.legal_actions and version != IMPLICIT_REWARD_VERSION:
+        raise ValueError("First-Legal requires the Original First implicit reward")
+    if getattr(args, "resume", None) and args.legal_actions != saved_legal:
+        raise ValueError("Cannot resume Replay across action domains")
     args.reward_version = version
     if version == R0_VERSION:
         if cost is None and saved.get("reward_version") == R0_VERSION:
@@ -375,7 +403,9 @@ def train(args):
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
     trainer = J2SAC(args.variant, cfg, args.device)
-    replay = J2Replay(cfg.replay_capacity, args.seed)
+    if args.init_weights and (args.legal_actions or state.get("action_version") == LEGAL_ACTION_VERSION):
+        raise ValueError("First-Legal comparisons require fresh initialization and independent replay")
+    replay = (LegalReplay if args.legal_actions else J2Replay)(cfg.replay_capacity, args.seed)
     args.output.mkdir(parents=True, exist_ok=False)
     env = _make_env(args, allow_sumo_seed_override=True)
     collector = J2Collector(env)
@@ -430,6 +460,8 @@ def evaluation_record(args, checkpoint, env):
         "training_seed": checkpoint.get("train_seed"),
         "training_steps": checkpoint["progress"]["steps"],
         "training_reward_version": checkpoint.get("reward_version"),
+        "training_action_version": checkpoint.get("action_version"),
+        "evaluation_legal_actions": isinstance(env, FirstLegalEnv),
         "training_max_active_steps": contract.get("max_active_steps", checkpoint.get("runtime", {}).get("max_active_steps")),
         "evaluation_seed": runtime["seed"],
         "evaluation_max_active_steps": env.max_active_steps,
@@ -482,6 +514,8 @@ def main():
         command.add_argument("--reward-version", choices=(REWARD_VERSION, R0_VERSION, SPEED_STALLED_VERSION,
                                                           HISTORICAL_REWARD_VERSION, NONLINEAR_REWARD_VERSION,
                                                           IMPLICIT_REWARD_VERSION))
+        command.add_argument("--legal-actions", action=argparse.BooleanOptionalAction, default=None,
+                             help="Use the zero-centered static action domain with j2_reward_implicit_v2")
         command.add_argument("--time-cost-per-second", type=float)
         command.add_argument("--device")
         command.add_argument("--torch-threads", type=int, help="Limit PyTorch intra-op CPU threads for this process")

@@ -34,6 +34,8 @@ R0 通过 `--reward-version j2_reward_r0_v1 --time-cost-per-second <每秒成本
 
 `--reward-version j2_reward_implicit_v2` 选择极简隐式奖励。每个 0.1 s 动作步根据动作前物理车道，以 E77 末端为距离零点计算未完成换道惩罚，并叠加平方速度奖励和前车 TTC 惩罚。逐步日志的 `implicit_reward_state` 记录距离、拓扑需求、权重及前后车采样，`reward_components` 中的 `reward_total` 为五项之和。回合日志的 `implicit_driving_metrics` 记录首次有效汇入（含 J104 自然合流）、E77 入口状态、最后一次保持至回合结束的出口准备起点、同路段车道归属变化及安全指标。
 
+First-Legal-A/B 在上述隐式奖励下增加训练参数 `--legal-actions`。新训练默认沿用 Original。评估和完整恢复默认读取 checkpoint 的动作版本，跨版本 Replay 会被拒绝。合法域只读取当前物理道路和 passenger 邻道许可。每个符号半轴以零点为中心缩放，禁止方向压入 KEEP 区间，内部道路及双侧禁止时横向固定为零。SAC 在原归一化坐标下修正横向密度，仅在可自由选择横向动作的决策帧计入横向熵。逐步日志 `legal_mapping` 保存映射前后值与边界，回合日志按横向决策帧统计方向及越界率，越界率分母为该阶段非零方向意图数。配对评估的 `common-arrivals.json` 记录同场景共同到达时的 B 减 A 速度及旅行时间差。反事实评价仍需启用 `--counterfactual`，只覆盖有证据的已发生事件。
+
 独立入口为 `python -B -m src.j2_training`，子命令为 `train` 和 `evaluate`。训练需要指定 `--variant A` 或 `--variant B`、`--steps`、冻结场景 `--config`、官方 SUMO 1.18.0 的 `--sumo-binary` 和新的 `--output` 目录。归档场景同时需要 `--route-sha256`。评估使用同样的场景参数和 `--checkpoint`，取对应 Actor 的确定性动作。输出包含逐步执行日志、训练更新日志、回合指标与 checkpoint。 [训练入口源码](src/j2_training.py)
 
 模型训练种子 `--seed` 默认是 42。每个训练回合的 SUMO 种子为模型训练种子加从 0 开始的回合索引，默认依次为 42、43、44……。训练复用指定的交通路线与出发计划文件，评估继续使用各自场景配置中的 SUMO 种子。
@@ -62,6 +64,14 @@ python -B -m src.j2_paired_evaluate --cases conf/j2-paired-seed44.json \
 `manifest.json` 保存配对输入，`samples.csv` 每个模型、每个样本一行，链接到逐回合证据。`summary.csv` 按档位和模型汇总。到达率和碰撞率以完整评估回合为分母，预算截断单列。速度按完整回合的均速等权平均，通行时间只对到达回合求均值。安全列给出紧急停车回合数；同车道 TTC 先取回合最小值，再对有观测值的回合求均值，同时给出该分母。请求数、提交数、物理完成数分别累计，有效换道率以可判定的完成事件为分母；分母为零时留空。驾驶有效性沿用现有判定版本，缺少反事实证据的事件保留其可判定性限制。
 
 训练计数读取 `summary.json` 的 `steps`、`updates`、`episodes`。逐步明细可含动作前终止记录，回合明细可含预算截断，汇总时按字段和终止原因统计。完整续训使用实验冻结源码，跨版本恢复须单独验证。
+
+### SUMO 原生基线
+
+使用 First 的 `traffic/input-index.json` 和原评估输入。每个 `--seed` 顺序评估 Native、Strategic、Keep，输出目录必须独立。三组保留原生跟驰，分别使用默认换道模式、仅战略换道和禁止主动换道。轨迹与 SUMO 换道 XML 同时保留，可区分同路段跨线、稳定完成、跨连接前未稳定的事件和自然合流。
+
+```bash
+python -m src.j2_native_evaluate --traffic /path/to/traffic --sumo-binary /path/to/sumo-1.18.0 --seed 22001 --output /path/to/evaluation
+```
 
 ## 冻结背景
 

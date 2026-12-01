@@ -435,14 +435,18 @@ def driving_folders(root):
                    if (path.parent / "events.jsonl.gz").is_file()})
 
 
+def archived_pair(path):
+    pair = load(path)
+    traces = {side: load(path.parent / side / "branch.json.gz")["trace"] for side in ("lc", "keep")}
+    folders = driving_folders(path.parent / "lc")
+    if len(folders) != 1:
+        raise ValueError(f"Expected exactly one LC driving episode in {path.parent}")
+    return pair, traces, folders[0]
+
+
 def pair_sources(root):
     for path in sorted(Path(root).rglob("pair.json")):
-        pair = load(path)
-        traces = {side: load(path.parent / side / "branch.json.gz")["trace"] for side in ("lc", "keep")}
-        folders = driving_folders(path.parent / "lc")
-        if len(folders) != 1:
-            raise ValueError(f"Expected exactly one LC driving episode in {path.parent}")
-        yield pair, traces, folders[0]
+        yield archived_pair(path)
 
 
 def classify_pairs(sources, config):
@@ -461,20 +465,54 @@ def classify_pairs(sources, config):
 
 def evaluate_archives(output, config=EvaluationConfig(), *, pair_roots=(), episode_roots=(), sweep=False):
     start = perf_counter()
-    sources = [source for root in pair_roots for source in pair_sources(root)]
-    if len({pair["pair_id"] for pair, _, _ in sources}) != len(sources):
-        raise ValueError("Repeated pair ID")
-    by_pair, decisions = classify_pairs(sources, config)
+    # Diagnostic branches under a standard episode are never additional factual episodes.
+    folders = set()
+    pair_paths = {p.resolve() for root in pair_roots for p in Path(root).rglob("pair.json")}
+    for root in episode_roots:
+        root = Path(root).resolve()
+        for path in driving_folders(root):
+            if any(p.name == "pairs" and p.parent.name == "first" and p.is_relative_to(root)
+                   for p in path.parents):
+                continue
+            folders.add(path)
+            paired = path.parent.parent / "first" / "pairs"
+            pair_paths.update(p.resolve() for p in paired.glob("*/pair.json"))
+    folders = sorted(folders)
+    sources = []  # Keep the trajectories in memory only when repeatedly sweeping thresholds.
+    pair_ids = set()
+    by_pair, decisions = [], []
+    for path in sorted(pair_paths):
+        source = archived_pair(path)
+        pair_id = source[0]["pair_id"]
+        if pair_id in pair_ids:
+            raise ValueError("Repeated pair ID")
+        pair_ids.add(pair_id)
+        found, unlinked = classify_pairs([source], config)
+        by_pair.extend(found)
+        decisions.extend(unlinked)
+        if sweep:
+            sources.append(source)
     by_id = {row["event_id"]: row for row in by_pair}
     if len(by_id) != len(by_pair):
         raise ValueError("An Event ID appears in several pairs")
     episode_events, episodes = [], []
-    folders = sorted({path for root in episode_roots for path in driving_folders(root)})
+    first_reports = []
     for folder in folders:
         maneuvers = {row["maneuver_id"]: row for row in rows(folder, "maneuvers")}
         events = [by_id.get(event["event_id"]) or classify(event, config, maneuver=maneuvers.get(event.get("maneuver_id")))
                   for event in rows(folder, "events")]
         events.extend(classify(event, config) for event in rows(folder, "unattributed"))
+        report_path = folder.parent.parent / "first" / "report.json"
+        if config == EvaluationConfig() and report_path.is_file():
+            report = load(report_path)
+            retained = report["events"]
+            first_reports.append(report)
+            def identity(row):
+                return row["event_id"], row["start_time"], row["physical_status"]
+            if (report.get("classification_version") != VERSION or
+                    [identity(row) for row in retained] != [identity(row) for row in events]):
+                raise ValueError(f"First report does not match the original episode in {folder}")
+            events = [{**row, **by_id[row["event_id"]]} if row["event_id"] in by_id else row for row in retained]
         episodes.append(episode_summary(folder, events))
         episode_events.extend(events)
     output = Path(output)
@@ -482,9 +520,15 @@ def evaluate_archives(output, config=EvaluationConfig(), *, pair_roots=(), episo
     for name, value in (("paired-events", by_pair), ("decision-only", decisions), ("episode-events", episode_events),
                         ("episodes", episodes)):
         write(output / f"{name}.json", value)
-    summary = dict(version=VERSION, config=asdict(config), paired=dict(pairs=len(sources),
+    summary = dict(version=VERSION, config=asdict(config), paired=dict(pairs=len(pair_ids),
                    decision_only=len(decisions), **event_summary(by_pair)),
                    episodes=aggregate_episodes(episodes, episode_events))
+    if first_reports and len(first_reports) == len(folders):
+        from src.j2_first_evaluation import summarize
+        summary["episodes"]["effective_lane_changes"] = summarize(
+            episode_events, [t for r in first_reports for t in r["transitions"]],
+            [a for r in first_reports for a in r["attempts"]], sum(r["summary"]["requested"] for r in first_reports),
+            sum(r["summary"]["submitted"] for r in first_reports))
     if sweep:
         sensitivity = []
         for horizon in HORIZONS:

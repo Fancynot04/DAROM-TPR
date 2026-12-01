@@ -8,8 +8,9 @@ from src.envs.exit_rules import route_missed_before_step
 from src.envs.j2_common import EGO_ROUTE, FROZEN_NET
 from src.envs.route_lane_plan import RouteLaneNetwork
 from src.j2_implicit_reward import (
-    ENTRY_HASHES, IMPLICIT_CONFIG, NONLINEAR_PROTOCOL, ImplicitRewards, SplitDistance, route_weight,
+    IMPLICIT_CONFIG, NONLINEAR_PROTOCOL, ImplicitRewards, SplitDistance, route_weight,
 )
+from src.j2_first_legal import PRE_LEGAL_HASHES, REVIEWED_ENTRY_HASHES
 from src.j2_checkpoint import source_hashes
 
 
@@ -139,7 +140,7 @@ def test_terminal_values_and_reviewed_entry_points(sample):
                             "Timeout": -400, "Missed Exit": -400, "Emergency Braking": -400}.items():
         assert tracker.terminal(event) == expected
     hashes = source_hashes()
-    assert all(hashes[key] == value for key, value in ENTRY_HASHES.items())
+    assert all(hashes[key] == value for key, value in REVIEWED_ENTRY_HASHES.items())
 
 
 def test_outstanding_request_keeps_physical_lane_cost(sample, monkeypatch):
@@ -187,7 +188,7 @@ def test_previous_checkpoint_resume_remains_strict():
                     sac=dict(gamma=.99, learning_starts=10, replay_capacity=2),
                     traffic=dict(strategy="train_seed_plus_episode_index_v1", seed=44),
                     termination_version="existing", train_seed=44, source_hashes=source_hashes())
-    saved = {**contract, "source_hashes": {**contract["source_hashes"], **PREVIOUS_ENTRY_HASHES}}
+    saved = {**contract, "source_hashes": {**contract["source_hashes"], **PRE_LEGAL_HASHES, **PREVIOUS_ENTRY_HASHES}}
     state = dict(**saved, contract=saved, version=2, kind="resume", episode_boundary=True,
                  progress=dict(steps=1, episodes=1, warmup_steps=1, replay_size=1,
                                next_resume_step=2, next_eval_checkpoint_step=2),
