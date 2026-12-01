@@ -195,3 +195,113 @@ bc_actor, metadata = load_actor("models_experiments/bc-reproduce-A/actor.pt")
 assert trainer.actor.variant == metadata["variant"]
 trainer.actor.load_state_dict(bc_actor.state_dict(), strict=True)
 ```
+
+#### V2 专家与碰撞诊断
+
+同一 rollout 命令可用 `--expert v2` 选择基于跟驰模型安全速度、目标车道
+4 秒前后间隙预测和在途请求的规则专家。纵向安全速度来自实时 TraCI
+`getFollowSpeed`，SL2015 上一仿真步的换道状态不能直接充当下一条请求。
+评估旧 Actor 时加入 `--shadow-expert v1`，可同时记录学生实际状态上的
+参考动作。参考映射使用独立的日志对象，执行仍只有学生的一条请求。
+对纯专家重放，`--diagnostic` 保存相同的时间、实时/延迟周车槽和碰撞对象。
+
+```bash
+python -m src.j2_bc_failure <带诊断日志的回合目录> <新建诊断输出目录>
+python -m src.j2_bc_supervision_audit --train tmp/ai/bc/final/{t1,t2,t3} \
+  --val tmp/ai/bc/final/v4 --output tmp/ai/bc-v2/loss-audit-replay.json
+```
+
+前者保存从入网到碰撞的每步前后车间距、相对速度、TTC、实际与请求加速度、
+横向执行及观测差异。后者在固定的 466df1 数据和初始化上交叉比较映射前／后
+区间监督与换道权重 1／5。训练器的 `--loss-domain raw` 仅切换监督区间，
+评估继续使用 First-Legal。V2 示范需在校验与训练时显式传入 `--expert v2`。
+默认专家与训练损失沿用 V1 和 mapped。
+
+固定 50 种子使用 `native-first/traffic` 归档的每个独立配置和
+`input-index.json` 的 route SHA。复现时从本节前面的命令设置 `base`、
+`PY` 和 `binary`，然后在新目录运行：
+
+```bash
+traffic="$base/tmp/ai/native-first/traffic"
+out=tmp/ai/expert-gate-reproduction
+for seed in $(seq 22001 22050); do
+    sha=$("$PY" -c 'import json,sys;print(json.load(open(sys.argv[1]))["files"][sys.argv[2]]["route_sha256"])' "$traffic/input-index.json" "$seed")
+    for expert in v1 v2 v2-closing-rear; do
+        "$PY" -B -m src.j2_bc_rollout --expert "$expert" --split eval \
+          --config "$traffic/inputs/medium/$seed/episode.sumocfg" --route-sha256 "$sha" \
+          --sumo-binary "$binary" --output "$out/$expert/$seed"
+    done
+done
+```
+
+V2 主方案使用完整目标车道间隙预测。独立的 `v2-closing-rear` 候选只在后车
+能于请求窗口内追近时减速让行。复现两组泛化分别取 45001–45010、45101–45110，
+用 `python -m src.j2_bc_cases --output <新目录> --seed <seed> --tier Medium
+--template-config <44002/episode.sumocfg> --template-route-sha256 <44002 的归档路由哈希>`
+生成配置，使用命令返回的配置路径和路由 SHA 执行同一 rollout。
+
+对原 466df1 失败轨迹，在本节开头的 `case_run` 函数中选择新的输出根目录。
+执行 `case_run 44005 eval expert-44005 --diagnostic`，再对 44005、44006
+执行 `case_run "$seed" eval "bc-$seed" --checkpoint
+models_experiments/j2-bc-466df1-A/actor.pt --shadow-expert v1`。
+每个生成的目录均可传给 `src.j2_bc_failure`。
+
+#### 原生轨迹近似动作与制动监督
+
+可用 `--record-state` 同时记录 TraCI 返回的原生模型横向状态位和纳入外部影响后的状态位。原生轨迹不包含 DAROM 请求。
+下面的工具以同一配置和交通种子创建真实公共执行器实例，核对两条轨迹的
+时间、车道、位置、车速和前车身份：
+
+```bash
+python -m src.j2_native_evaluate --config <episode.sumocfg> --seed <交通种子> --mode Strategic \
+  --record-state --route-sha256 <路由SHA256> --sumo-binary <SUMO-1.18.0> --output <原生输出目录>
+python -m src.j2_native_labels --native <原生输出目录>/Strategic/<交通种子> --config <episode.sumocfg> \
+  --sumo-binary <SUMO-1.18.0> --route-sha256 <路由SHA256> --tracking --output <新回放目录>
+```
+
+目标纵向加速度由相邻速度差除以 0.1 秒得到，并与后帧 SUMO 加速度交叉核验。
+固定版本下，公共执行器持续一秒的 setAcceleration 请求与下一步实际响应之间
+有插值差异；使用 1.1 倍作为逆映射，超范围请求屏蔽纵向监督。跟踪模式另加
+速度和位置误差校正，单独记录实际提交的动作。离线横向标签需要同道路物理
+开始与完成证据、方向和原生状态位；跨连接、在途和证据不确定的决策均屏蔽。
+监督目标可以读取后帧。回放观察来自当前公共执行器，其历史、有效请求及
+物理反馈均由已经执行的步骤产生，逐步按观测年龄验证历史。加上 `--record-observations`
+可将动作前 139 维观察写入对齐日志。原生状态与回放偏离时，该帧失去监督资格。
+
+对通过数据校验的 V2 到达示范可使用：
+
+```bash
+python -m src.j2_bc train --expert v2 --variant A --loss-domain raw --lc-weight 1 \
+  --brake-weight 4 --epochs 8 --batch-size 256 --seed 42 \
+  --train <独立训练回合目录...> --val <独立验证回合目录...> --output <新模型目录>
+```
+
+将 `--lc-weight` 改为 5 并使用另一个输出目录即可做同种子消融。
+`--brake-weight` 只对有效请求 ≤ −2 m/s² 的纵向 Huber 项加权，默认值 1。
+验证分开记录普通及关键制动 MAE、减速标签被预测为正加速的比例及分母。
+`src.j2_bc_closed_loop` 接受 `--network <路网> <回合目录...>`，从相同物理
+判据汇总所有对照。原生控制器的外部非法提议计数留空。闭环 TTC 指标仅涵盖
+有同车道前车 TTC < 3 秒且后帧速度可测的步骤。
+
+#### 冻结策略的纵横向交叉控制
+
+在 `src.j2_bc_rollout` 的单回合评估命令中指定 `--checkpoint <BC权重> --expert v2`。
+加上 `--expert-component longitudinal` 得到专家纵向、Actor 横向的 G2，
+改用 `--expert-component lateral` 得到 Actor 纵向、专家横向的 G3。
+混合动作只向公共执行器提交一次，逐步校验观察历史等于此前实际采用的请求。
+V2 仍按自己的目标车道及实际在途状态调速。G4 使用原确定性 Actor，
+`--shadow-expert v2` 可记录该车实际访问状态上的双分量参考建议。
+
+以下命令分析自然分布上每个有效换道请求的潜空间均值与标准差、原始区间概率、
+确定性动作到阈值的有符号距离，以及与前一决策的对比。训练与验证分别运行。
+
+```bash
+python -m src.j2_bc_event_audit --checkpoint <BC权重> --split val \
+  --episodes <逐回合验证目录...> --output <新审计JSON>
+```
+
+可选训练开关 `--event-balanced --expert v2 --loss-domain raw --lc-weight 1 --brake-weight 4` 使用独立采样的两批观察。
+每轮纵向遍历一次所有原始帧，横向抽取与原始有效决策数相同的样本。六类目标采样质量为
+普通 KEEP 40%、E75 合法等待 22%、LEFT 7%、RIGHT 1%、发起请求前 2 秒的准备 KEEP 15%、
+在途 KEEP 15%。同一请求 ID 的标签先均分事件权重再均分帧权重；准备状态沿用原 KEEP 标签。
+没有请求关联的重复方向标签不计入独立事件采样。验证保持自然分布。

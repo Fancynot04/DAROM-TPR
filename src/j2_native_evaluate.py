@@ -7,6 +7,7 @@ from pathlib import Path
 from statistics import mean
 from xml.etree import ElementTree as ET
 
+from src.experiment_tracking import sha256
 from src.envs.stalled import StalledDetector
 from src.envs.exit_rules import route_missed_before_step
 from src.envs.j2_common import EGO_ROUTE, J2CommonEnv
@@ -65,12 +66,12 @@ class PhysicalObserver:
                 self.maneuver = None
 
 
-def evaluate(traffic, binary, output, seed, mode, index):
+def evaluate(traffic, binary, output, seed, mode, index, *, config=None, record_state=False):
     output.mkdir(parents=True, exist_ok=False)
-    config = traffic / "inputs" / "medium" / str(seed) / "episode.sumocfg"
+    config = config or traffic / "inputs" / "medium" / str(seed) / "episode.sumocfg"
     env = J2CommonEnv(config, binary, output, route_sha256=index["files"][str(seed)]["route_sha256"])
     world = env.world = env.j2_world
-    if world.runtime["config_sha256"] != index["files"][str(seed)]["config_sha256"]:
+    if world.config_seed != seed or world.runtime["config_sha256"] != index["files"][str(seed)]["config_sha256"]:
         raise ValueError("First config hash mismatch")
     world.lanechange_output = (output / "lanechanges.xml").resolve()
     conn = world.start()
@@ -109,6 +110,8 @@ def evaluate(traffic, binary, output, seed, mode, index):
         reason = None
         while reason is None:
             pre = trace[-1]
+            if record_state:
+                pre["native_lc_state"] = {str(d): list(vehicle.getLaneChangeState("ego", d)) for d in (-1, 1)}
             pos = env._route_lane_position("ego")
             if env.active_steps["ego"] and route_missed_before_step(conn, "ego", plan, pos):
                 reason = "Missed Exit"
@@ -169,18 +172,31 @@ def evaluate(traffic, binary, output, seed, mode, index):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("traffic", "sumo-binary", "output"):
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--traffic", type=Path, help="Archived fixed Medium input index")
+    source.add_argument("--config", type=Path, help="One independently generated episode configuration")
+    parser.add_argument("--route-sha256", help="Expected route hash for --config")
+    parser.add_argument("--mode", choices=MODES, action="append")
+    parser.add_argument("--record-state", action="store_true", help="Record both TraCI lane-change state bitsets")
+    for name in ("sumo-binary", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--seed", type=int, action="append", required=True)
     args = parser.parse_args()
-    index = json.loads((args.traffic / "input-index.json").read_text())
-    if index["tier"] != "Medium" or index["eval_seeds"] != list(range(22001, 22051)):
-        raise ValueError("Unexpected First holdout manifest")
+    if args.config:
+        if len(args.seed) != 1 or not args.route_sha256:
+            parser.error("--config requires one --seed and --route-sha256")
+        index = {"files": {str(args.seed[0]): {"route_sha256": args.route_sha256,
+                                             "config_sha256": sha256(args.config)}}}
+    else:
+        index = json.loads((args.traffic / "input-index.json").read_text())
+        if index["tier"] != "Medium" or index["eval_seeds"] != list(range(22001, 22051)):
+            raise ValueError("Unexpected First holdout manifest")
+        if not set(args.seed).issubset(index["eval_seeds"]):
+            parser.error("Seed outside archived Medium set")
     for seed in args.seed:
-        if seed not in index["eval_seeds"]:
-            raise ValueError(seed)
-        for mode in MODES:
-            evaluate(args.traffic, args.sumo_binary, args.output / mode / str(seed), seed, mode, index)
+        for mode in args.mode or MODES:
+            evaluate(args.traffic, args.sumo_binary, args.output / mode / str(seed), seed, mode, index,
+                     config=args.config, record_state=args.record_state)
 
 
 if __name__ == "__main__":
