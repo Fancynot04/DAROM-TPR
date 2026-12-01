@@ -7,12 +7,12 @@ import pytest
 import torch
 
 from src.agents.j2_replay import DecisionFrame, J2Replay, Transition
-from src.agents.j2_sac import J2SAC
+from src.agents.j2_sac import J2SAC, J2SACConfig
 from src.envs.j2_learning import J2Collector, REWARD_VERSION, TERMINATION_VERSION
 from src.envs.j2_common import J2CommonEnv
 from src.envs.j2_observation import J2ObservationSnapshot
 from src.j2_checkpoint import (TRAFFIC_STRATEGY, capture_rng, evaluation_payload, final_snapshot_payload,
-                               read_checkpoint, require_resume, restore_rng, resume_payload, save_checkpoint,
+                               read_checkpoint, require_resume, restore_rng, restore_training, resume_payload, save_checkpoint,
                                validate_resume, validate_weights)
 
 
@@ -94,7 +94,7 @@ def test_atomic_publish_preserves_previous_on_failure(tmp_path, monkeypatch):
 def test_strict_resume_and_legacy_evaluation(tmp_path):
     trainer = J2SAC("A")
     weights = evaluation_payload(trainer, {"steps": 1}, {}, 42)
-    legacy = {k: v for k, v in weights.items() if k not in ("kind", "action_version", "network_version")}
+    legacy = {k: v for k, v in weights.items() if k not in ("kind", "action_version", "network_version", "critic_mode")}
     legacy["version"] = 1
     assert validate_weights(legacy) == "A"
     for payload in (legacy, weights):
@@ -176,3 +176,46 @@ def test_mid_episode_snapshot_keeps_replay_but_rejects_full_resume(tmp_path):
 def test_single_ego_does_not_accept_retired_stalled_options(option):
     with pytest.raises(TypeError, match="unexpected keyword argument"):
         J2CommonEnv(None, None, None, **{option: True})
+
+
+@pytest.mark.parametrize("saved_mode", ("live", "actor_only", "live_actor"))
+def test_resume_mode_must_match_saved_network(saved_mode):
+    from src.j2_checkpoint import model_contract
+
+    model = model_contract("A", critic_mode=saved_mode)
+    state = dict(**model, version=2, kind="resume", episode_boundary=True, contract=model)
+    for requested in ("live", "actor_only", "live_actor"):
+        if requested != saved_mode:
+            with pytest.raises(ValueError, match="critic_mode"):
+                validate_resume(state, model_contract("A", critic_mode=requested))
+
+@pytest.mark.parametrize("mode", ("actor_only", "live_actor"))
+def test_restored_trainer_reproduces_next_update(tmp_path, mode):
+    from src.j2_checkpoint import episode_traffic, model_contract
+
+    cfg = J2SACConfig(replay_capacity=4, batch_size=2, learning_starts=0)
+    trainer = J2SAC("B", cfg, critic_mode=mode)
+    replay = J2Replay(4, 42)
+    replay.add(transition(0))
+    replay.add(Transition(frame(1), np.zeros(2), -2, None, terminated=True))
+    trainer.update(replay.sample(2, "cpu"))
+    contract = {**model_contract("B", critic_mode=mode),
+                "traffic": {"strategy": TRAFFIC_STRATEGY, "seed": 42},
+                "train_seed": 42, "reward_version": REWARD_VERSION, "termination_version": TERMINATION_VERSION,
+                "sac": vars(cfg)}
+    progress = dict(steps=2, episodes=1, replay_size=2, warmup_steps=0,
+                    next_resume_step=4, next_eval_checkpoint_step=4)
+    env = SimpleNamespace(observation_snapshot=lambda: None, terminations={"ego": True},
+                          terminal_reasons={"ego": "Timeout"})
+    rng = np.random.default_rng(42)
+    payload = resume_payload(trainer, replay, progress, contract, {}, rng, "cpu", SimpleNamespace(env=env, pending=None))
+    path = tmp_path / "resume.pt"
+    save_checkpoint(path, payload)
+    expected = trainer.update(replay.sample(2, "cpu"))
+    restored, recovered = J2SAC("B", cfg, critic_mode=mode), J2Replay(4, 0)
+    state = read_checkpoint(path)
+    validate_resume(state, contract)
+    assert state["next_traffic"] == episode_traffic(contract, 1)
+    restore_training(state, restored, recovered)
+    restore_rng(state["rng"], rng, "cpu")
+    assert restored.update(recovered.sample(2, "cpu")) == expected

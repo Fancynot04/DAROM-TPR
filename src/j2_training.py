@@ -12,7 +12,7 @@ from time import perf_counter
 import numpy as np
 import torch
 
-from src.agents.j2_policy import ACTION_SCALE, POLICY_WIDTHS, J2Actor
+from src.agents.j2_policy import ACTION_SCALE, CRITIC_STATE_DIMS, POLICY_WIDTHS, J2Actor
 from src.agents.j2_replay import J2Replay
 from src.agents.j2_sac import J2SAC, J2SACConfig
 from src.envs.control import parse_action
@@ -231,6 +231,10 @@ def _resolve_reward(args, checkpoint=None):
 
 def _resolve_training(args, state):
     saved = state["contract"] if args.resume else {}
+    saved_mode = saved.get("critic_mode", "live")
+    args.critic_mode = getattr(args, "critic_mode", None) or saved_mode
+    if args.resume and args.critic_mode != saved_mode:
+        raise ValueError("Incompatible J2 full resume: critic_mode")
     defaults = dict(seed=saved.get("train_seed", 42), max_active_steps=saved.get("max_active_steps", 2500),
                     checkpoint_every=saved.get("scheduling", {}).get("checkpoint_every", 500_000),
                     device=saved.get("backend", {}).get("device", "cpu"))
@@ -402,7 +406,7 @@ def train(args):
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
-    trainer = J2SAC(args.variant, cfg, args.device)
+    trainer = J2SAC(args.variant, cfg, args.device, critic_mode=args.critic_mode)
     if args.init_weights and (args.legal_actions or state.get("action_version") == LEGAL_ACTION_VERSION):
         raise ValueError("First-Legal comparisons require fresh initialization and independent replay")
     replay = (LegalReplay if args.legal_actions else J2Replay)(cfg.replay_capacity, args.seed)
@@ -457,6 +461,7 @@ def evaluation_record(args, checkpoint, env):
     runtime = env.j2_world.runtime
     return {
         "checkpoint_sha256": sha256(args.checkpoint),
+        "training_critic_mode": checkpoint.get("critic_mode", "live"),
         "training_seed": checkpoint.get("train_seed"),
         "training_steps": checkpoint["progress"]["steps"],
         "training_reward_version": checkpoint.get("reward_version"),
@@ -526,6 +531,8 @@ def main():
                                  metavar=("BEFORE_S", "AFTER_S"),
                                  help="Record J2 driving evaluation with the specified speed windows in seconds")
         else:
+            command.add_argument("--critic-mode", choices=CRITIC_STATE_DIMS,
+                                 help="Twin-Q observation mode (fresh default: live; resume: saved mode)")
             budget = command.add_mutually_exclusive_group(required=True)
             budget.add_argument("--steps", type=int, help="Cumulative effective control-step budget")
             budget.add_argument("--additional-steps", type=int, help="Additional effective steps after --resume")

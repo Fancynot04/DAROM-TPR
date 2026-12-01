@@ -12,11 +12,12 @@ from uuid import uuid4
 import numpy as np
 import torch
 
-from src.agents.j2_policy import ACTION_SCALE, POLICY_WIDTHS
+from src.agents.j2_policy import ACTION_SCALE, CRITIC_STATE_DIMS, POLICY_WIDTHS
 from src.envs.j2_common import EGO_ROUTE, VERSION
 from src.envs.j2_learning import REWARD_VERSION, TERMINATION_VERSION
 from src.envs.j2_observation import observation_schema
 from src.experiment_tracking import atomic_write, runtime_versions, sha256
+from src.j2_critic_compat import CRITIC_MODE_ENTRY_HASHES
 from src.j2_first_legal import ACTION_VERSION as LEGAL_ACTION_VERSION, PRE_LEGAL_HASHES, REVIEWED_ENTRY_HASHES
 from src.j2_historical_reward import HISTORICAL_ENTRY_HASHES, HISTORICAL_REWARD_VERSION
 from src.j2_implicit_reward import IMPLICIT_REWARD_VERSION
@@ -40,15 +41,22 @@ PRE_NONLINEAR_REWARD_HASHES = {
 }
 
 
-def network_layout(variant):
+PRE_CRITIC_MODE_HASHES = {
+    **REVIEWED_ENTRY_HASHES,
+    "src/agents/j2_policy.py": "57b0d2df965ebfaa9b1a7f697df86b4d0bed00d5b2cac58ea31e81706db24090",
+}
+
+
+def network_layout(variant, critic_mode="live"):
     width = POLICY_WIDTHS[variant]
     return {"encoder": {"traffic": [93, 64, 64], "gru": [20, 2, 64], "fusion": [134, 128, 256]},
             "policy_heads": [[256, width, width, 2]] if variant == "A" else [[256, width, width, 1]] * 2,
-            "twin_q": [100, 256, 256, 1]}
+            "twin_q": [CRITIC_STATE_DIMS[critic_mode] + 2, 256, 256, 1]}
 
 
-def model_contract(variant, legal=False):
-    return {"variant": variant, "network_version": NETWORK_VERSION, "networks": network_layout(variant),
+def model_contract(variant, legal=False, critic_mode="live"):
+    return {"variant": variant, "network_version": NETWORK_VERSION, "networks": network_layout(variant, critic_mode),
+            "critic_mode": critic_mode,
             "observation": observation_schema(), "action_version": LEGAL_ACTION_VERSION if legal else ACTION_VERSION, "action_semantics":
             {**ACTION_SEMANTICS, "lateral_mapping": LEGAL_ACTION_VERSION} if legal else ACTION_SEMANTICS}
 
@@ -95,7 +103,7 @@ def training_contract(trainer, env, seed, checkpoint_every, device, *, replay_fi
     legal = runtime.get("action_version") == LEGAL_ACTION_VERSION
     if legal:
         hashes["src/j2_first_legal.py"] = sha256(Path(__file__).with_name("j2_first_legal.py"))
-    return {**model_contract(trainer.actor.variant, legal), "sac": asdict(trainer.config), "train_seed": seed,
+    return {**model_contract(trainer.actor.variant, legal, trainer.critic.mode), "sac": asdict(trainer.config), "train_seed": seed,
             "reward_version": reward_version, "reward_config": asdict(tracker.config),
             **({"reward_parameters": dict(env.reward_parameters)} if reward_source else {}),
             "reward_protocol": asdict(tracker.protocol),
@@ -127,7 +135,12 @@ def validate_weights(state, expected_variant=None):
     version = state.get("version")
     if variant not in ("A", "B") or (expected_variant is not None and expected_variant != variant):
         raise ValueError("Incompatible J2 checkpoint variant")
-    expected = model_contract(variant, state.get("action_version") == LEGAL_ACTION_VERSION)
+    mode = state.get("critic_mode", "live")
+    if mode not in CRITIC_STATE_DIMS:
+        raise ValueError(f"Incompatible J2 critic_mode: {mode}")
+    expected = model_contract(variant, state.get("action_version") == LEGAL_ACTION_VERSION, mode)
+    if "critic_mode" not in state:
+        expected.pop("critic_mode")
     if version == 1 and "kind" not in state:
         # Historical J2 evaluation checkpoints carry the same weights and observation layout.
         expected.pop("network_version")
@@ -155,12 +168,20 @@ def episode_traffic(contract, episode_index):
 def validate_resume(state, contract):
     require_resume(state)
     validate_weights(state, contract["variant"])
-    missing = sorted(key for key, value in contract.items() if state["contract"].get(key) != value)
+    saved_contract = {"critic_mode": "live", **state["contract"]}
+    if state.get("critic_mode", "live") != contract.get("critic_mode", "live"):
+        raise ValueError("Incompatible J2 full resume: critic_mode")
+    missing = sorted(key for key, value in contract.items() if saved_contract.get(key) != value)
     version = contract["reward_version"]
     if "source_hashes" in missing and state.get("reward_version") == version:
         hashes = contract["source_hashes"]
-        if (contract.get("action_version") == ACTION_VERSION
-                and all(hashes.get(key) == value for key, value in REVIEWED_ENTRY_HASHES.items())):
+        if (contract.get("critic_mode", "live") == "live"
+                and all(hashes.get(key) == value for key, value in CRITIC_MODE_ENTRY_HASHES.items())):
+            hashes = {**hashes, **PRE_CRITIC_MODE_HASHES}
+            if state["contract"].get("source_hashes") == hashes:
+                missing.remove("source_hashes")
+        if ("source_hashes" in missing and contract.get("action_version") == ACTION_VERSION
+                and all(hashes.get(key) == value for key, value in PRE_CRITIC_MODE_HASHES.items())):
             hashes = {**hashes, **PRE_LEGAL_HASHES}
             if state["contract"].get("source_hashes") == hashes:
                 missing.remove("source_hashes")
@@ -234,7 +255,7 @@ def restore_rng(state, warmup, device):
 
 def evaluation_payload(trainer, progress, runtime, seed):
     reward_version = runtime.get("reward_version", REWARD_VERSION)
-    contract = model_contract(trainer.actor.variant, runtime.get("action_version") == LEGAL_ACTION_VERSION)
+    contract = model_contract(trainer.actor.variant, runtime.get("action_version") == LEGAL_ACTION_VERSION, trainer.critic.mode)
     return {"version": CHECKPOINT_VERSION, "kind": "evaluation", **contract,
             "sac": asdict(trainer.config), "reward_version": reward_version,
             "termination_version": runtime.get("termination_version", TERMINATION_VERSION),

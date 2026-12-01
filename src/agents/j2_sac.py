@@ -44,10 +44,10 @@ def _backward(loss, optimizer, parameters, max_norm):
 
 
 class J2SAC:
-    def __init__(self, variant, config=J2SACConfig(), device="cpu"):
+    def __init__(self, variant, config=J2SACConfig(), device="cpu", *, critic_mode="live"):
         self.config = config
         self.actor = J2Actor(variant).to(device)
-        self.critic = J2TwinQ().to(device)
+        self.critic = J2TwinQ(critic_mode).to(device)
         self.target_critic = deepcopy(self.critic).eval().requires_grad_(False)
         self.log_alpha = nn.Parameter(torch.tensor(log(config.initial_alpha), dtype=torch.float32, device=device))
         self.actor_optimizer = torch.optim.Adam(self.actor.parameters(), lr=config.learning_rate)
@@ -67,9 +67,10 @@ class J2SAC:
         bootstrap = ~batch["terminated"]
         if bootstrap.any():
             bounds = batch.get("next_bounds")
-            sample, _ = self._policy_sample(batch["next_actor_obs"][bootstrap], batch["next_lateral_mask"][bootstrap],
+            next_actor_obs = batch["next_actor_obs"][bootstrap]
+            sample, _ = self._policy_sample(next_actor_obs, batch["next_lateral_mask"][bootstrap],
                                             bounds[bootstrap] if bounds is not None else None)
-            q1, q2 = self.target_critic(batch["next_critic_obs"][bootstrap], sample.action)
+            q1, q2 = self.target_critic(batch["next_critic_obs"][bootstrap], sample.action, next_actor_obs)
             target[bootstrap] += self.config.gamma * (torch.minimum(q1, q2) - self.log_alpha.exp() * sample.log_prob)
         return target
 
@@ -82,7 +83,7 @@ class J2SAC:
         mask = batch["lateral_mask"]
         current_action = effective_action(batch["action"], mask)
         target = self.td_target(batch)
-        q1, q2 = self.critic(batch["critic_obs"], current_action)
+        q1, q2 = self.critic(batch["critic_obs"], current_action, batch["actor_obs"])
         q1_loss, q2_loss = ((q1 - target).square().mean(), (q2 - target).square().mean())
         critic_grad = _backward(q1_loss + q2_loss, self.critic_optimizer, self.critic.parameters(), 10.0)
         self.critic_optimizer.step()
@@ -91,7 +92,7 @@ class J2SAC:
         self.critic.requires_grad_(False)
         try:
             sample, active = self._policy_sample(batch["actor_obs"], mask, batch.get("bounds"))
-            policy_q1, policy_q2 = self.critic(batch["critic_obs"], sample.action)
+            policy_q1, policy_q2 = self.critic(batch["critic_obs"], sample.action, batch["actor_obs"])
             actor_loss = (self.log_alpha.detach().exp() * sample.log_prob - torch.minimum(policy_q1, policy_q2)).mean()
             actor_grad = _backward(actor_loss, self.actor_optimizer, self.actor.parameters(), 10.0)
             lon_grad, lat_grad = self.actor.output_grad_norms()

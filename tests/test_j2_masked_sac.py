@@ -109,8 +109,9 @@ def _batch(size=5):
 
 
 @pytest.mark.parametrize("variant", ("A", "B"))
-def test_no_due_lateral_gradient_even_after_adam_has_momentum(variant):
-    trainer = J2SAC(variant)
+@pytest.mark.parametrize("mode", ("live", "actor_only", "live_actor"))
+def test_no_due_lateral_gradient_even_after_adam_has_momentum(variant, mode):
+    trainer = J2SAC(variant, critic_mode=mode)
     batch = _batch()
     batch["lateral_mask"][0] = True
     assert trainer.update(batch)["lat_output_grad_norm"] > 0
@@ -141,7 +142,7 @@ def test_next_mask_controls_target_and_only_true_termination_skips_bootstrap():
             return PolicySample(actions, actions, effective_action(torch.tensor([[-.5, -.7], [-.5, -.7]]), mask))
 
     class TargetQ(nn.Module):
-        def forward(self, state, action):
+        def forward(self, state, action, actor_obs):
             assert state[:, 0].tolist() == [7., 8.]
             return action.sum(1), action.sum(1) + 1
 
@@ -260,3 +261,59 @@ def test_checkpoint_requires_variant_and_observation_layout(tmp_path):
     torch.save(payload, path)
     with pytest.raises(ValueError, match="Incompatible"):
         load_policy(path, "cpu")
+
+
+@pytest.mark.parametrize("mode,width", [("live", 100), ("actor_only", 141), ("live_actor", 231)])
+def test_critic_fields_at_each_sac_call(mode, width):
+    trainer = J2SAC("A", critic_mode=mode)
+    batch = _batch(3)
+    for prefix, offset in [("", 10), ("next_", 1000)]:
+        batch[prefix + "actor_obs"][:] = torch.arange(417).reshape(3, 139) + offset
+        batch[prefix + "critic_obs"][:] = torch.arange(294).reshape(3, 98) - offset
+    batch["action"][:] = torch.tensor([1., 3.])
+    batch["lateral_mask"][1] = True
+    batch["next_lateral_mask"][0] = True
+    batch["terminated"][1] = True
+    batch["truncated"][2] = True
+
+    def expected(prefix):
+        live = batch[prefix + "critic_obs"].clone()
+        actor = batch[prefix + "actor_obs"].clone()
+        scale = torch.tensor([1000., 5., 30.] + [50., 20., 30.] * 30)
+        live[:, :93] /= scale
+        actor[:, :93] /= scale
+        actor[:, 93:133] /= 5
+        actor[:, 133] /= 20
+        return {"live": live, "actor_only": actor, "live_actor": torch.cat([live, actor[:, 3:134]], 1)}[mode]
+
+    online, targets = [], []
+    for critic, seen in [(trainer.critic, online), (trainer.target_critic, targets)]:
+        for q in (critic.q1, critic.q2):
+            q.register_forward_pre_hook(lambda _, args, dst=seen: dst.append(args[0].detach().clone()))
+    trainer.update(batch)
+    assert len(online) == 4 and len(targets) == 2
+    for x in online:
+        assert x.shape == (3, width)
+        torch.testing.assert_close(x[:, :-2], expected(""))
+        assert (x[[0, 2], -1] == 0).all()
+    torch.testing.assert_close(online[0][:, -2:], effective_action(batch["action"], batch["lateral_mask"]) / 5)
+    for x in targets:
+        torch.testing.assert_close(x[:, :-2], expected("next_")[[0, 2]])
+        assert x[1, -1] == 0
+
+
+@pytest.mark.parametrize("variant", ("A", "B"))
+@pytest.mark.parametrize("mode", ("live", "actor_only", "live_actor"))
+def test_actor_checkpoint_inference_without_critic(tmp_path, variant, mode):
+    trainer = J2SAC(variant, critic_mode=mode)
+    payload = evaluation_payload(trainer, {"steps": 3}, {}, 42)
+    assert payload["critic_mode"] == mode
+    if mode == "live":
+        del payload["critic_mode"]  # Historical v2 evaluation format.
+    path = tmp_path / "policy.pt"
+    torch.save(payload, path)
+    actor, _ = load_policy(path, "cpu", variant)
+    obs, mask = torch.randn(3, 139), torch.tensor([True, False, True])
+    with torch.no_grad():
+        assert torch.equal(actor(obs, mask, deterministic=True).action,
+                           trainer.actor(obs, mask, deterministic=True).action)

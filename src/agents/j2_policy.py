@@ -8,10 +8,13 @@ from torch import nn
 from torch.nn import functional as F
 
 from src.agents.j2_darom_encoder import J2AsyncDAROMEncoder
-from src.envs.j2_observation import CRITIC_DIM, TRAFFIC_DIM, TRAFFIC_SCALE
+from src.envs.j2_observation import (
+    ACTOR_DIM, CONTROL_START, CRITIC_DIM, HISTORY_END, TRAFFIC_DIM, TRAFFIC_SCALE,
+)
 
 
 ACTION_SCALE = 5.0
+CRITIC_STATE_DIMS = {"live": CRITIC_DIM, "actor_only": ACTOR_DIM, "live_actor": CRITIC_DIM + CONTROL_START - 3}
 POLICY_WIDTHS = {"A": 256, "B": 160}
 
 
@@ -102,19 +105,36 @@ class J2Actor(nn.Module):
 
 
 class J2TwinQ(nn.Module):
-    def __init__(self):
+    def __init__(self, mode="live"):
         super().__init__()
+        if mode not in CRITIC_STATE_DIMS:
+            raise ValueError(f"Unknown J2 critic mode: {mode}")
+        self.mode = mode
         self.register_buffer("traffic_scale", torch.tensor(TRAFFIC_SCALE, dtype=torch.float32))
-        self.q1 = self._network()
-        self.q2 = self._network()
+        width = CRITIC_STATE_DIMS[mode] + 2
+        self.q1 = self._network(width)
+        self.q2 = self._network(width)
 
     @staticmethod
-    def _network():
-        return nn.Sequential(nn.Linear(CRITIC_DIM + 2, 256), nn.ReLU(), nn.Linear(256, 256), nn.ReLU(), nn.Linear(256, 1))
+    def _network(width):
+        return nn.Sequential(nn.Linear(width, 256), nn.ReLU(), nn.Linear(256, 256), nn.ReLU(), nn.Linear(256, 1))
 
-    def forward(self, state, action):
-        if state.ndim != 2 or state.shape[1] != CRITIC_DIM or action.shape != (len(state), 2):
-            raise ValueError("J2 Twin-Q expects batched 98-dimensional states and joint 2-dimensional actions")
-        inputs = torch.cat((state[:, :TRAFFIC_DIM] / self.traffic_scale, state[:, TRAFFIC_DIM:],
-                            action / ACTION_SCALE), dim=-1)
+    def forward(self, state, action, actor_obs=None):
+        parts = []
+        if self.mode != "actor_only":
+            if state.shape != (len(action), CRITIC_DIM):
+                raise ValueError("Expected a batch of live J2 observations")
+            parts.extend((state[:, :TRAFFIC_DIM] / self.traffic_scale, state[:, TRAFFIC_DIM:]))
+        if self.mode != "live":
+            if actor_obs is None or actor_obs.shape != (len(action), ACTOR_DIM):
+                raise ValueError("Expected a matching batch of J2 Actor observations")
+            start = 0 if self.mode == "actor_only" else 3
+            parts.extend((actor_obs[:, start:TRAFFIC_DIM] / self.traffic_scale[start:],
+                          actor_obs[:, TRAFFIC_DIM:HISTORY_END] / ACTION_SCALE,
+                          actor_obs[:, HISTORY_END:CONTROL_START] / 20.0))
+            if self.mode == "actor_only":
+                parts.append(actor_obs[:, CONTROL_START:])
+        if action.ndim != 2 or action.shape[1] != 2:
+            raise ValueError("Expected joint 2-dimensional J2 actions")
+        inputs = torch.cat((*parts, action / ACTION_SCALE), dim=-1)
         return self.q1(inputs).squeeze(-1), self.q2(inputs).squeeze(-1)
