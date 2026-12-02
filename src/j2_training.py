@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter
+from contextlib import ExitStack
 from dataclasses import asdict
 import json
 from pathlib import Path
@@ -24,6 +25,7 @@ from src.j2_checkpoint import (
     restore_rng, restore_training, resume_payload, save_checkpoint, training_contract, validate_resume,
     validate_weights,
 )
+from src.j2_bc_expert import PilotEnv
 from src.j2_first_legal import ACTION_VERSION as LEGAL_ACTION_VERSION, FirstLegalEnv, LegalFrame, LegalReplay, map_proposal
 from src.j2_historical_reward import (
     HISTORICAL_REWARD_PARAMETERS, HISTORICAL_REWARD_VERSION, J2HistoricalRewardEnv,
@@ -33,7 +35,11 @@ from src.j2_nonlinear_reward import (
     NONLINEAR_REWARD_PARAMETERS, NONLINEAR_REWARD_VERSION, J2NonlinearRewardEnv,
 )
 from src.j2_r0 import J2R0Env, R0Parameters, R0_VERSION
+from src.j2_sac_stages import frozen_audit, initialize_actor
 from src.j2_speed_stalled import J2SpeedStalledEnv, SPEED_STALLED_VERSION
+
+
+PILOT_REWARD_VERSION = PilotEnv.reward_version
 
 
 def load_policy(path, device, expected_variant=None):
@@ -69,10 +75,20 @@ def _training_source(manifest):
 
 
 @torch.inference_mode()
-def policy_action(actor, frame, device, *, deterministic):
+def policy_action(actor, frame, device, *, deterministic, diagnostics=None):
     observation = torch.tensor(frame.observation.actor, device=device).unsqueeze(0)
     mask = torch.tensor([frame.lateral_mask], device=device, dtype=torch.bool)
-    action = actor(observation, mask, deterministic=deterministic).raw_action[0].cpu().numpy()
+    with ExitStack() as hooks:
+        if diagnostics is not None:
+            latent = []
+            heads = (actor.shared,) if actor.variant == "A" else (actor.longitudinal, actor.lateral)
+            for head in heads:
+                hook = head.log_std.register_forward_hook(
+                    lambda _module, _inputs, output: latent.append(output[0].clamp(-20., 2.).exp()))
+                hooks.callback(hook.remove)
+        action = actor(observation, mask, deterministic=deterministic).raw_action[0].cpu().numpy()
+    if diagnostics is not None:
+        diagnostics.update(latent_std=torch.cat(latent).tolist(), proposal=action.tolist())
     return map_proposal(frame, action) if isinstance(frame, LegalFrame) else action
 
 
@@ -183,6 +199,8 @@ def _make_env(args, *, driving_evaluation=None, allow_sumo_seed_override=False):
         env_type = J2HistoricalRewardEnv
     elif getattr(args, "reward_version", None) == IMPLICIT_REWARD_VERSION:
         env_type = FirstLegalEnv if getattr(args, "legal_actions", False) else J2ImplicitRewardEnv
+    elif getattr(args, "reward_version", None) == PILOT_REWARD_VERSION:
+        env_type = PilotEnv
     elif getattr(args, "reward_version", None) == NONLINEAR_REWARD_VERSION:
         env_type = J2NonlinearRewardEnv
     elif getattr(args, "reward_version", None) == SPEED_STALLED_VERSION:
@@ -202,8 +220,10 @@ def _resolve_reward(args, checkpoint=None):
     saved_legal = saved.get("action_version") == LEGAL_ACTION_VERSION
     if getattr(args, "legal_actions", None) is None:
         args.legal_actions = saved_legal
-    if args.legal_actions and version != IMPLICIT_REWARD_VERSION:
-        raise ValueError("First-Legal requires the Original First implicit reward")
+    if args.legal_actions and version not in (IMPLICIT_REWARD_VERSION, PILOT_REWARD_VERSION):
+        raise ValueError("First-Legal requires an implicit reward configuration")
+    if version == PILOT_REWARD_VERSION and not args.legal_actions:
+        raise ValueError("c5cc6f requires --legal-actions")
     if getattr(args, "resume", None) and args.legal_actions != saved_legal:
         raise ValueError("Cannot resume Replay across action domains")
     args.reward_version = version
@@ -214,7 +234,7 @@ def _resolve_reward(args, checkpoint=None):
             raise ValueError("Fresh R0 requires --time-cost-per-second")
         args.r0_parameters = R0Parameters(cost)
     elif version in (REWARD_VERSION, SPEED_STALLED_VERSION, HISTORICAL_REWARD_VERSION,
-                     NONLINEAR_REWARD_VERSION, IMPLICIT_REWARD_VERSION) and cost is None:
+                     NONLINEAR_REWARD_VERSION, IMPLICIT_REWARD_VERSION, PILOT_REWARD_VERSION) and cost is None:
         if (version == saved.get("reward_version") == HISTORICAL_REWARD_VERSION
                 and saved.get("reward_parameters") != HISTORICAL_REWARD_PARAMETERS):
             raise ValueError("Incompatible historical J2 reward parameters")
@@ -251,7 +271,8 @@ def _resolve_training(args, state):
         if not args.resume or args.additional_steps < 1:
             raise ValueError("--additional-steps requires --resume and a positive budget")
         args.steps = previous + args.additional_steps
-    if args.steps <= previous or args.checkpoint_every < 1 or args.max_active_steps < 1:
+    zero_eval_export = args.steps == 0 and getattr(args, "actor_init", None) and not args.resume
+    if (args.steps <= previous and not zero_eval_export) or args.checkpoint_every < 1 or args.max_active_steps < 1:
         raise ValueError("Require a cumulative budget beyond the saved step and positive intervals")
     if args.pause_after_episode is not None and args.pause_after_episode <= (state["progress"]["episodes"] if args.resume else 0):
         raise ValueError("Pause episode must be beyond the completed episode count")
@@ -259,11 +280,34 @@ def _resolve_training(args, state):
         args.replay_final_only = saved.get("scheduling", {}).get("replay_final_only", False)
     if args.replay_final_only and args.pause_after_episode is not None:
         raise ValueError("Final-only Replay requires reaching the requested step budget")
+    if zero_eval_export and args.replay_final_only:
+        raise ValueError("A zero-step Actor export does not have Replay")
     values = {**asdict(J2SACConfig()), **saved.get("sac", {})}
     values.update({key: getattr(args, key) for key in values if getattr(args, key) is not None})
     allowed_gamma = (.99, .995) if getattr(args, "r0_parameters", None) is not None else (.99,)
-    if values["gamma"] not in allowed_gamma:
+    if getattr(args, "reward_version", None) == PILOT_REWARD_VERSION:
+        allowed_gamma = (.999,)
+        if values["gamma"] not in allowed_gamma:
+            raise ValueError("c5cc6f requires explicit gamma=0.999")
+    elif values["gamma"] not in allowed_gamma:
         raise ValueError("J2 legacy requires gamma=0.99; R0 also supports explicit gamma=0.995")
+    saved_schedule = saved.get("scheduling", {}).get("staged_sac", {})
+    for option, default in (("prefill_steps", 0), ("prefill_policy", "sampled"), ("critic_warmup_updates", 0)):
+        value = getattr(args, option, None)
+        if value is None:
+            value = saved_schedule.get(option, default)
+        if args.resume and value != saved_schedule.get(option, default):
+            raise ValueError(f"Incompatible J2 full resume: {option}")
+        setattr(args, option, value)
+    if args.critic_warmup_updates < 0 or args.prefill_steps < 0:
+        raise ValueError("SAC phase budgets must be nonnegative")
+    if args.prefill_steps:
+        if not max(values["batch_size"], values["learning_starts"]) <= args.prefill_steps <= args.steps:
+            raise ValueError("Policy prefill must cover learning starts and a full batch within the step budget")
+        if values["replay_capacity"] < args.prefill_steps:
+            raise ValueError("Replay capacity must retain the complete policy prefill")
+    elif args.critic_warmup_updates or args.prefill_policy != "sampled":
+        raise ValueError("Critic warm-up and prefill policy require --prefill-steps")
     return J2SACConfig(**values)
 
 
@@ -289,18 +333,55 @@ def _write_eval_checkpoint(path, trainer, progress, env, seed, stream):
     _append_json(stream, dict(event="save_evaluation", step=progress["steps"], **evidence))
 
 
-def _log_step(stream, episode_log, result, frame, progress, env, trace):
+def _log_step(stream, episode_log, result, frame, progress, env, trace, sampling=None):
     row = episode_log.record(result, frame, progress["episodes"] + 1, progress["steps"])
     row["traffic_seed"] = env.j2_world.seed
     if trace:
         row.update(actor_obs=frame.observation.actor.tolist(), critic_obs=frame.observation.critic.tolist())
+    if sampling is not None:
+        row["sampling"] = sampling
     _append_json(stream, row)
 
 
-def _run_training(args, trainer, replay, env, collector, rng, progress, contract, load_evidence):
+def _log_update(args, trainer, replay, progress, committed, stream, *, critic_only=False):
+    batch, indices = replay.sample(trainer.config.batch_size, args.device, return_indices=True)
+    metrics = trainer.update_critic(batch) if critic_only else trainer.update(batch)
+    progress["updates"] += 1
+    row = {"update": progress["updates"], "transition": committed, "environment_steps": progress["steps"],
+           "replay_size": len(replay), "replay_lateral_fraction": replay.lateral_count / len(replay), **metrics}
+    if args.prefill_steps:
+        row["phase"] = "critic_warmup" if critic_only else "sac"
+    if critic_only:
+        progress["critic_warmup_updates"] += 1
+        row.update(critic_warmup_update=progress["critic_warmup_updates"],
+                   alpha=float(trainer.log_alpha.detach().exp()))
+    if args.trace_resume:
+        row["replay_indices"] = indices.tolist()
+    _append_json(stream, row)
+
+
+def _finish_prefill(args, trainer, replay, progress, committed, updates, checkpoints):
+    initial = progress["prefill_frozen_state"]
+    if frozen_audit(trainer) != initial or len(replay) != args.prefill_steps:
+        raise RuntimeError("Actor, temperature or Replay changed outside the policy prefill contract")
+    _append_json(checkpoints, dict(event="critic_warmup_start", step=committed, replay_size=len(replay), **initial))
+    for _ in range(args.critic_warmup_updates):
+        _log_update(args, trainer, replay, progress, committed, updates, critic_only=True)
+    final = frozen_audit(trainer)
+    if final != initial:
+        raise RuntimeError("Actor or temperature changed during Critic warm-up")
+    _append_json(checkpoints, dict(event="critic_warmup_end", step=committed,
+                                  updates=progress["critic_warmup_updates"], **final))
+    trainer.actor.requires_grad_(True)
+
+
+def _run_training(args, trainer, replay, env, collector, rng, progress, contract, load_evidence,
+                  checkpoint_callback=None):
     cfg = trainer.config
     interval = args.checkpoint_every
     committed = progress["steps"]
+    if args.prefill_steps and committed < args.prefill_steps:
+        trainer.actor.requires_grad_(False)
     collector.reset(seed=episode_traffic(contract, progress["episodes"])["seed"])
     episode_log = EpisodeLog()
     print(f"J2 {args.variant} | SUMO {env.j2_world.runtime['version']} | steps={committed}→{args.steps}"
@@ -311,17 +392,31 @@ def _run_training(args, trainer, replay, env, collector, rng, progress, contract
           (args.output / "checkpoints.jsonl").open("x") as checkpoint_log):
         if load_evidence is not None:
             _append_json(checkpoint_log, load_evidence)
+        if committed == 0 and (args.prefill_steps or getattr(args, "actor_init", None)):
+            path = args.output / "step-0.pt"
+            _write_eval_checkpoint(path, trainer, progress, env, args.seed, checkpoint_log)
+            if checkpoint_callback:
+                checkpoint_callback(0, path)
         while progress["steps"] < args.steps:
             frame = env.decision_frame()
-            raw = (warmup_action(rng, frame) if progress["warmup_steps"] < cfg.learning_starts
-                   else policy_action(trainer.actor, frame, args.device, deterministic=False))
+            prefilling = committed < args.prefill_steps
+            sampling = None
+            if args.prefill_steps:
+                mode = args.prefill_policy if prefilling else "sampled"
+                sampling = dict(phase="policy_prefill" if prefilling else "sac", mode=mode)
+                raw = policy_action(trainer.actor, frame, args.device, deterministic=mode == "deterministic",
+                                    diagnostics=sampling)
+            else:
+                raw = (warmup_action(rng, frame) if progress["warmup_steps"] < cfg.learning_starts
+                       else policy_action(trainer.actor, frame, args.device, deterministic=False))
             result = collector.step(frame, raw)
             progress["steps"] += result.advanced
             steps = progress["steps"]
             progress["warmup_steps"] = min(steps, cfg.learning_starts)
-            _log_step(step_log, episode_log, result, frame, progress, env, args.trace_resume)
+            _log_step(step_log, episode_log, result, frame, progress, env, args.trace_resume, sampling)
             ready = result.transitions
-            if steps == args.steps and not result.done:
+            prefill_boundary = prefilling and steps == args.prefill_steps
+            if (steps == args.steps or prefill_boundary) and not result.done:
                 if env.has_pre_action_missed_exit():
                     # Settle the task event without another effective action or policy sample.
                     frame = env.decision_frame()
@@ -330,26 +425,26 @@ def _run_training(args, trainer, replay, env, collector, rng, progress, contract
                         raise RuntimeError("Expected a task termination at the budget boundary")
                     _log_step(step_log, episode_log, result, frame, progress, env, args.trace_resume)
                     ready += result.transitions
-                else:
+                elif steps == args.steps:
                     ready += collector.budget_cutoff()
+                else:
+                    ready += collector.commit_live_transition()
 
             for transition in ready:
                 replay.add(transition)
                 committed += 1
                 progress["replay_size"] = len(replay)
-                if committed >= cfg.learning_starts and len(replay) >= cfg.batch_size and committed % cfg.train_every == 0:
-                    batch, indices = replay.sample(cfg.batch_size, args.device, return_indices=True)
-                    metrics = trainer.update(batch)
-                    progress["updates"] += 1
-                    row = {"update": progress["updates"], "transition": committed, "environment_steps": steps,
-                           "replay_size": len(replay), "replay_lateral_fraction": replay.lateral_count / len(replay), **metrics}
-                    if args.trace_resume:
-                        row["replay_indices"] = indices.tolist()
-                    _append_json(update_log, row)
+                if args.prefill_steps and committed == args.prefill_steps:
+                    _finish_prefill(args, trainer, replay, progress, committed, update_log, checkpoint_log)
+                elif (committed > args.prefill_steps and committed >= cfg.learning_starts
+                      and len(replay) >= cfg.batch_size and committed % cfg.train_every == 0):
+                    _log_update(args, trainer, replay, progress, committed, update_log)
                 if committed >= progress["next_eval_checkpoint_step"]:
                     progress["next_eval_checkpoint_step"] += interval
-                    _write_eval_checkpoint(args.output / f"step-{committed}.pt", trainer,
-                                           {**progress, "steps": committed}, env, args.seed, checkpoint_log)
+                    path = args.output / f"step-{committed}.pt"
+                    _write_eval_checkpoint(path, trainer, {**progress, "steps": committed}, env, args.seed, checkpoint_log)
+                    if checkpoint_callback:
+                        checkpoint_callback(committed, path)
 
             if result.done or steps == args.steps:
                 summary = episode_log.summary(env, progress["episodes"] + 1, steps)
@@ -393,7 +488,8 @@ def _run_training(args, trainer, replay, env, collector, rng, progress, contract
         _write_eval_checkpoint(args.output / "checkpoint.pt", trainer, progress, env, args.seed, checkpoint_log)
 
 
-def train(args):
+def train(args, *, checkpoint_callback=None):
+    actor_init = getattr(args, "actor_init", None)
     checkpoint_path = args.resume or args.init_weights
     load_start = perf_counter()
     state = read_checkpoint(checkpoint_path) if checkpoint_path else None
@@ -402,11 +498,14 @@ def train(args):
         require_resume(state)
     _resolve_reward(args, state if args.resume else None)
     cfg = _resolve_training(args, state)
+    if actor_init and not args.legal_actions:
+        raise ValueError("--actor-init requires --legal-actions for the BC/DAgger action contract")
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
     trainer = J2SAC(args.variant, cfg, args.device, critic_mode=args.critic_mode)
+    initialization = initialize_actor(trainer, actor_init, read_checkpoint(actor_init), args.device) if actor_init else None
     if args.init_weights and (args.legal_actions or state.get("action_version") == LEGAL_ACTION_VERSION):
         raise ValueError("First-Legal comparisons require fresh initialization and independent replay")
     replay = (LegalReplay if args.legal_actions else J2Replay)(cfg.replay_capacity, args.seed)
@@ -418,7 +517,18 @@ def train(args):
         contract = training_contract(trainer, env, args.seed, args.checkpoint_every, args.device,
                                      replay_final_only=args.replay_final_only)
         progress = _initial_progress(args.checkpoint_every)
-        load_evidence = None
+        if args.prefill_steps:
+            contract["scheduling"]["staged_sac"] = {key: getattr(args, key) for key in
+                                                    ("prefill_steps", "prefill_policy", "critic_warmup_updates")}
+            progress.update(prefill_frozen_state=frozen_audit(trainer), critic_warmup_updates=0)
+        if args.resume:
+            initialization = state["contract"].get("actor_initialization")
+        if initialization is not None:
+            contract["actor_initialization"] = progress["actor_initialization"] = initialization
+        if args.prefill_steps or initialization is not None:
+            for source in ("j2_sac_stages.py", "j2_bc.py", "j2_bc_expert.py"):
+                contract["source_hashes"][f"src/{source}"] = sha256(Path(__file__).with_name(source))
+        load_evidence = (dict(event="initialize_actor", step=0, **initialization) if actor_init else None)
         if checkpoint_path:
             restore_start = perf_counter()
             if args.resume:
@@ -439,7 +549,7 @@ def train(args):
                     "start_step": start_step, "start_episode": progress["episodes"], "target_steps": args.steps,
                     "start_traffic": episode_traffic(contract, progress["episodes"]),
                     "additional_steps_planned": args.steps - start_step, "checkpoint_input": load_evidence})
-        _run_training(args, trainer, replay, env, collector, rng, progress, contract, load_evidence)
+        _run_training(args, trainer, replay, env, collector, rng, progress, contract, load_evidence, checkpoint_callback)
         _write_json(args.output / "summary.json", progress)
         print(json.dumps(progress), flush=True)
     finally:
@@ -488,26 +598,34 @@ def evaluate(args):
     collector = J2Collector(env)
     episode = EpisodeLog()
     steps = 0
+    sample_seed = getattr(args, "sample_seed", None)
+    if sample_seed is not None:
+        torch.manual_seed(sample_seed)
+    gamma = .999 if args.reward_version == PILOT_REWARD_VERSION else checkpoint.get("sac", {}).get("gamma", .99)
+    discounted = 0.
     try:
         record = evaluation_record(args, checkpoint, env)
         collector.reset()
         with (args.output / "steps.jsonl").open("w") as stream:
             while True:
                 frame = env.decision_frame()
-                result = collector.step(frame, policy_action(actor, frame, args.device, deterministic=True))
+                result = collector.step(frame, policy_action(actor, frame, args.device, deterministic=sample_seed is None))
+                discounted += gamma ** steps * result.reward
                 steps += result.advanced
                 _append_json(stream, episode.record(result, frame, 1, steps))
                 if result.done:
                     break
         summary = {**record, "variant": actor.variant, "checkpoint": str(args.checkpoint.resolve()), "progress": progress,
+                   "sample_seed": sample_seed, "gamma": gamma, "discounted_return": discounted,
                    "runtime": env.j2_world.runtime, **episode.summary(env, 1, steps)}
         _write_json(args.output / "summary.json", summary)
-        print(f"J2 {actor.variant} deterministic evaluation | {summary['terminal_reason']} | steps={steps}", flush=True)
+        mode = "deterministic" if sample_seed is None else "sampled"
+        print(f"J2 {actor.variant} {mode} evaluation | {summary['terminal_reason']} | steps={steps}", flush=True)
     finally:
         env.close()
 
 
-def main():
+def main(argv=None, *, checkpoint_callback=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="mode", required=True)
     for name in ("train", "evaluate"):
@@ -518,7 +636,7 @@ def main():
         command.add_argument("--route-sha256")
         command.add_argument("--reward-version", choices=(REWARD_VERSION, R0_VERSION, SPEED_STALLED_VERSION,
                                                           HISTORICAL_REWARD_VERSION, NONLINEAR_REWARD_VERSION,
-                                                          IMPLICIT_REWARD_VERSION))
+                                                          IMPLICIT_REWARD_VERSION, PILOT_REWARD_VERSION))
         command.add_argument("--legal-actions", action=argparse.BooleanOptionalAction, default=None,
                              help="Use the zero-centered static action domain with j2_reward_implicit_v2")
         command.add_argument("--time-cost-per-second", type=float)
@@ -527,6 +645,8 @@ def main():
         command.add_argument("--source-manifest", type=Path, help="Source snapshot metadata for non-Git deployments")
         if name == "evaluate":
             command.add_argument("--checkpoint", type=Path, required=True)
+            command.add_argument("--sample-seed", type=int,
+                                 help="Sample the policy with this RNG seed instead of taking the mean")
             command.add_argument("--driving-evaluation-window", type=float, nargs=2,
                                  metavar=("BEFORE_S", "AFTER_S"),
                                  help="Record J2 driving evaluation with the specified speed windows in seconds")
@@ -539,6 +659,12 @@ def main():
             starting_point = command.add_mutually_exclusive_group()
             starting_point.add_argument("--resume", type=Path, help="Restore a complete episode-boundary checkpoint")
             starting_point.add_argument("--init-weights", type=Path, help="Start fresh training from compatible Actor weights")
+            starting_point.add_argument("--actor-init", type=Path, help="Load a strict First-Legal BC/DAgger Actor-only export")
+            command.add_argument("--prefill-steps", type=int, help="Collect frozen-policy transitions before any update")
+            command.add_argument("--prefill-policy", choices=("sampled", "deterministic"),
+                                 help="Policy used during prefill (default: sampled)")
+            command.add_argument("--critic-warmup-updates", type=int,
+                                 help="Twin-Q and target updates between prefill and SAC (default: 0)")
             command.add_argument("--seed", type=int, help="Model RNG seed and first training SUMO seed (default 42)")
             command.add_argument("--checkpoint-every", type=int, help="Save periodically (default 500,000 active steps)")
             command.add_argument("--max-active-steps", type=int, help="Task time limit (default 2,500; smaller for diagnostics)")
@@ -548,12 +674,15 @@ def main():
                                  help="Save Replay and optimizer state only at the final step budget")
             for key, value in asdict(J2SACConfig()).items():
                 command.add_argument("--" + key.replace("_", "-"), type=type(value))
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.torch_threads is not None:
         torch.set_num_threads(args.torch_threads)
     if args.mode == "evaluate" and args.device is None:
         args.device = "cpu"
-    (train if args.mode == "train" else evaluate)(args)
+    if args.mode == "train":
+        train(args, checkpoint_callback=checkpoint_callback)
+    else:
+        evaluate(args)
 
 
 if __name__ == "__main__":

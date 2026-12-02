@@ -105,3 +105,11 @@ class J2Collector:
         last = replace(self.pending, truncated=True)
         self.pending = None
         return (last,)
+
+    def commit_live_transition(self):
+        """Close the pending transition at a training phase boundary."""
+        if self.pending is None or self.env.has_pre_action_missed_exit():
+            raise RuntimeError("Settle a pending J2 task termination before changing training phase")
+        last = self.pending
+        self.pending = None
+        return (last,)

@@ -17,7 +17,7 @@ from src.envs.j2_common import EGO_ROUTE, VERSION
 from src.envs.j2_learning import REWARD_VERSION, TERMINATION_VERSION
 from src.envs.j2_observation import observation_schema
 from src.experiment_tracking import atomic_write, runtime_versions, sha256
-from src.j2_critic_compat import CRITIC_MODE_ENTRY_HASHES
+from src.j2_critic_compat import CRITIC_MODE_ENTRY_HASHES, STAGED_SAC_ENTRY_HASHES
 from src.j2_first_legal import ACTION_VERSION as LEGAL_ACTION_VERSION, PRE_LEGAL_HASHES, REVIEWED_ENTRY_HASHES
 from src.j2_historical_reward import HISTORICAL_ENTRY_HASHES, HISTORICAL_REWARD_VERSION
 from src.j2_implicit_reward import IMPLICIT_REWARD_VERSION
@@ -44,6 +44,13 @@ PRE_NONLINEAR_REWARD_HASHES = {
 PRE_CRITIC_MODE_HASHES = {
     **REVIEWED_ENTRY_HASHES,
     "src/agents/j2_policy.py": "57b0d2df965ebfaa9b1a7f697df86b4d0bed00d5b2cac58ea31e81706db24090",
+}
+
+PRE_STAGED_SAC_HASHES = {
+    "src/j2_training.py": "6a422a83a51508e43e26c14c12c54fc08f00f69d14865cbb801858db59968843",
+    "src/j2_checkpoint.py": "8b5eea015e0f77f66c1072dcb1f50fcd4c0b4dd8dea8722aa22fd6992ca06790",
+    "src/agents/j2_sac.py": "3a1fbbdceb0ed2a676a4aba5b84b7b10d76a6376a733b6c6325efb47289c8179",
+    "src/envs/j2_learning.py": "384d4f65589d2238382637f5dabd5cbb27278a72901dda87f6ffddeb26d4c259",
 }
 
 
@@ -100,12 +107,15 @@ def training_contract(trainer, env, seed, checkpoint_every, device, *, replay_fi
         hashes["src/j2_nonlinear_reward.py"] = sha256(Path(__file__).with_name("j2_nonlinear_reward.py"))
     if reward_version in (NONLINEAR_REWARD_VERSION, IMPLICIT_REWARD_VERSION):
         hashes["src/j2_historical_reward.py"] = sha256(Path(__file__).with_name("j2_historical_reward.py"))
+    if reward_version == "j2_first_legal_terminal_c5cc6f":
+        for source in ("j2_bc_expert.py", "j2_implicit_reward.py", "j2_nonlinear_reward.py", "j2_historical_reward.py"):
+            hashes[f"src/{source}"] = sha256(Path(__file__).with_name(source))
     legal = runtime.get("action_version") == LEGAL_ACTION_VERSION
     if legal:
         hashes["src/j2_first_legal.py"] = sha256(Path(__file__).with_name("j2_first_legal.py"))
     return {**model_contract(trainer.actor.variant, legal, trainer.critic.mode), "sac": asdict(trainer.config), "train_seed": seed,
             "reward_version": reward_version, "reward_config": asdict(tracker.config),
-            **({"reward_parameters": dict(env.reward_parameters)} if reward_source else {}),
+            **({"reward_parameters": dict(env.reward_parameters)} if hasattr(env, "reward_parameters") else {}),
             "reward_protocol": asdict(tracker.protocol),
             "termination_version": getattr(env, "termination_version", TERMINATION_VERSION),
             "max_active_steps": env.max_active_steps,
@@ -165,6 +175,45 @@ def episode_traffic(contract, episode_index):
             "episode_index": episode_index}
 
 
+def _legacy_source_match(hashes, saved_hashes, contract):
+    version = contract["reward_version"]
+    if hashes == saved_hashes:
+        return True
+    if (contract.get("critic_mode", "live") == "live"
+            and all(hashes.get(key) == value for key, value in CRITIC_MODE_ENTRY_HASHES.items())):
+        hashes = {**hashes, **PRE_CRITIC_MODE_HASHES}
+        if saved_hashes == hashes:
+            return True
+    if (contract.get("action_version") == ACTION_VERSION
+            and all(hashes.get(key) == value for key, value in PRE_CRITIC_MODE_HASHES.items())):
+        hashes = {**hashes, **PRE_LEGAL_HASHES}
+        if saved_hashes == hashes:
+            return True
+    if version != IMPLICIT_REWARD_VERSION:
+        from src.j2_implicit_reward import ENTRY_HASHES, PREVIOUS_ENTRY_HASHES
+        if all(hashes.get(key) == value for key, value in ENTRY_HASHES.items()):
+            previous = {**hashes, **PREVIOUS_ENTRY_HASHES}
+            if saved_hashes == previous:
+                return True
+    baseline = None
+    if all(hashes.get(key) == value for key, value in HISTORICAL_ENTRY_HASHES.items()):
+        baseline = hashes
+    elif version != NONLINEAR_REWARD_VERSION and all(
+        hashes.get(key) == value for key, value in NONLINEAR_COMPATIBLE_HASHES.items()
+    ):
+        baseline = {**hashes, **PRE_NONLINEAR_REWARD_HASHES, **HISTORICAL_ENTRY_HASHES}
+    if baseline is not None:
+        predecessors = {
+            REWARD_VERSION: (*LEGACY_ENTRY_PREDECESSORS, POST_R0_ENTRY_HASHES, SPEED_STALLED_ENTRY_HASHES),
+            R0_VERSION: (POST_R0_ENTRY_HASHES, SPEED_STALLED_ENTRY_HASHES),
+            SPEED_STALLED_VERSION: (SPEED_STALLED_ENTRY_HASHES,),
+        }.get(version, ())
+        if any(saved_hashes == {**baseline, **prior}
+               for prior in ({}, *predecessors)):
+            return True
+    return False
+
+
 def validate_resume(state, contract):
     require_resume(state)
     validate_weights(state, contract["variant"])
@@ -175,38 +224,14 @@ def validate_resume(state, contract):
     version = contract["reward_version"]
     if "source_hashes" in missing and state.get("reward_version") == version:
         hashes = contract["source_hashes"]
-        if (contract.get("critic_mode", "live") == "live"
-                and all(hashes.get(key) == value for key, value in CRITIC_MODE_ENTRY_HASHES.items())):
-            hashes = {**hashes, **PRE_CRITIC_MODE_HASHES}
-            if state["contract"].get("source_hashes") == hashes:
-                missing.remove("source_hashes")
-        if ("source_hashes" in missing and contract.get("action_version") == ACTION_VERSION
-                and all(hashes.get(key) == value for key, value in PRE_CRITIC_MODE_HASHES.items())):
-            hashes = {**hashes, **PRE_LEGAL_HASHES}
-            if state["contract"].get("source_hashes") == hashes:
-                missing.remove("source_hashes")
-        if "source_hashes" in missing and version != IMPLICIT_REWARD_VERSION:
-            from src.j2_implicit_reward import ENTRY_HASHES, PREVIOUS_ENTRY_HASHES
-            if all(hashes.get(key) == value for key, value in ENTRY_HASHES.items()):
-                previous = {**hashes, **PREVIOUS_ENTRY_HASHES}
-                if state["contract"].get("source_hashes") == previous:
-                    missing.remove("source_hashes")
-        baseline = None
-        if all(hashes.get(key) == value for key, value in HISTORICAL_ENTRY_HASHES.items()):
-            baseline = hashes
-        elif version != NONLINEAR_REWARD_VERSION and all(
-            hashes.get(key) == value for key, value in NONLINEAR_COMPATIBLE_HASHES.items()
-        ):
-            baseline = {**hashes, **PRE_NONLINEAR_REWARD_HASHES, **HISTORICAL_ENTRY_HASHES}
-        if baseline is not None and "source_hashes" in missing:
-            predecessors = {
-                REWARD_VERSION: (*LEGACY_ENTRY_PREDECESSORS, POST_R0_ENTRY_HASHES, SPEED_STALLED_ENTRY_HASHES),
-                R0_VERSION: (POST_R0_ENTRY_HASHES, SPEED_STALLED_ENTRY_HASHES),
-                SPEED_STALLED_VERSION: (SPEED_STALLED_ENTRY_HASHES,),
-            }.get(version, ())
-            if any(state["contract"].get("source_hashes") == {**baseline, **prior}
-                   for prior in ({}, *predecessors)):
-                missing.remove("source_hashes")
+        saved_hashes = saved_contract["source_hashes"]
+        candidates = [hashes]
+        if ("staged_sac" not in contract.get("scheduling", {}) and "actor_initialization" not in contract
+                and "src/j2_bc_expert.py" not in hashes
+                and all(hashes.get(key) == value for key, value in STAGED_SAC_ENTRY_HASHES.items())):
+            candidates.append({**hashes, **PRE_STAGED_SAC_HASHES})
+        if any(_legacy_source_match(candidate, saved_hashes, contract) for candidate in candidates):
+            missing.remove("source_hashes")
     missing += [key for key in ("reward_version", "termination_version", "sac", "train_seed")
                 if state.get(key) != contract[key] and key not in missing]
     if state.get("reward_parameters") != contract.get("reward_parameters") and "reward_parameters" not in missing:
@@ -231,6 +256,12 @@ def validate_resume(state, contract):
             or progress["replay_size"] != replay["size"]
             or any(progress[key] <= steps for key in ("next_resume_step", "next_eval_checkpoint_step"))):
         raise ValueError("Invalid J2 resume progress, replay cursor or next traffic state")
+    staged = contract.get("scheduling", {}).get("staged_sac")
+    if staged:
+        expected_updates = staged["critic_warmup_updates"] if steps >= staged["prefill_steps"] else 0
+        if (progress.get("critic_warmup_updates") != expected_updates or progress["updates"] < expected_updates
+                or (steps <= staged["prefill_steps"] and progress["updates"] != expected_updates)):
+            raise ValueError("Invalid J2 staged SAC resume progress")
 
 
 def capture_rng(warmup, device):

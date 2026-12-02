@@ -15,6 +15,8 @@ from src.envs.j2_driving_evaluation import Overtake, front_leader
 from src.envs.j2_driving_samples import sample
 from src.envs.route_lane_plan import RouteLaneNetwork
 from src.j2_driving_behavior import topology_transitions
+from src.j2_bc_expert import PilotEnv
+from src.j2_implicit_reward import IMPLICIT_CONFIG, neighbor_sample
 from src.rewards.events import EMERGENCY_BRAKING_EVENT, STALLED_EVENT
 
 MODES = {"Native": 1621, "Strategic": 513, "Keep": 512}
@@ -66,7 +68,7 @@ class PhysicalObserver:
                 self.maneuver = None
 
 
-def evaluate(traffic, binary, output, seed, mode, index, *, config=None, record_state=False):
+def evaluate(traffic, binary, output, seed, mode, index, *, config=None, record_state=False, score_c5cc6f=False):
     output.mkdir(parents=True, exist_ok=False)
     config = config or traffic / "inputs" / "medium" / str(seed) / "episode.sumocfg"
     env = J2CommonEnv(config, binary, output, route_sha256=index["files"][str(seed)]["route_sha256"])
@@ -108,6 +110,7 @@ def evaluate(traffic, binary, output, seed, mode, index, *, config=None, record_
         collisions = []
         stall_detector = StalledDetector(block_grace_s=3.)
         reason = None
+        pre_action_terminal = False
         while reason is None:
             pre = trace[-1]
             if record_state:
@@ -115,8 +118,12 @@ def evaluate(traffic, binary, output, seed, mode, index, *, config=None, record_
             pos = env._route_lane_position("ego")
             if env.active_steps["ego"] and route_missed_before_step(conn, "ego", plan, pos):
                 reason = "Missed Exit"
+                pre_action_terminal = True
                 break
             speed = pre["ego"]["speed_mps"]
+            if score_c5cc6f:
+                front = neighbor_sample(vehicle, "ego", speed, IMPLICIT_CONFIG.following_lookahead)
+                pre["reward_front_ttc_s"] = front["ttc_s"]
             speeds.append(speed)
             roads[pre["ego"]["road"]].append(speed)
             if pre["lanes"]["current"]["front"] == []:
@@ -164,6 +171,8 @@ def evaluate(traffic, binary, output, seed, mode, index, *, config=None, record_
                       free_samples=len(free), road_speeds={k: [mean(v), len(v)] for k,v in roads.items()},
                       crossings=observer.crossings, events=observer.events, maneuvers=observer.maneuvers, transitions=transitions,
                       collision_records=collisions)
+        if score_c5cc6f:
+            result.update(reward_version=PilotEnv.reward_version, pre_action_terminal=pre_action_terminal)
         (output / "summary.json").write_text(json.dumps(result, indent=2))
         print(mode, seed, reason, len(speeds), flush=True)
     finally:

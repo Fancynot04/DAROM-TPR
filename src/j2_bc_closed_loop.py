@@ -11,7 +11,7 @@ from src.j2_bc_observed_changes import observed_changes
 from src.j2_implicit_reward import SplitDistance, route_weight
 
 
-def native_return(frames, reason, geometry, gamma=.999):
+def native_return(frames, reason, geometry, gamma=.999, *, pre_action_terminal=False):
     total = uncertainty = 0.
     merged = False
     for step, (frame, successor) in enumerate(zip(frames, frames[1:])):
@@ -19,15 +19,16 @@ def native_return(frames, reason, geometry, gamma=.999):
         speed = ego["speed_mps"]
         remaining = geometry.remaining(ego["route_index"], ego["lane_id"], ego["lane_position_m"])
         front = frame["lanes"]["current"]["front"]
-        if front and front[0]["ttc_status"] == "unavailable":
+        exact_ttc = "reward_front_ttc_s" in frame
+        if not exact_ttc and front and front[0]["ttc_status"] == "unavailable":
             raise ValueError("Missing native leader kinematics")
-        ttc = front[0]["ttc_s"] if front else None
+        ttc = frame["reward_front_ttc_s"] if exact_ttc else front[0]["ttc_s"] if front else None
         risk = max(0., 1. - ttc/3.) if ttc is not None else 0.
         # Native samples look ahead 100 m; reward looks ahead 120 m.
         unseen = 0.
-        if front is None:
+        if not exact_ttc and front is None:
             unseen = 1.
-        elif not front and speed > 0:
+        elif not exact_ttc and not front and speed > 0:
             unseen = max(0., 1. - 100. / (3 * speed))
         post = successor["ego"]
         merge = not merged and post is not None and (post["road"] == "E76" or
@@ -35,10 +36,12 @@ def native_return(frames, reason, geometry, gamma=.999):
         merged |= merge
         reward = (.03 * min(1., speed/30.)**2 - .015 * route_weight(remaining) * ego["min_lane_changes_required"]
                   - .05 * risk + float(merge))
-        if step == len(frames)-2:
+        if step == len(frames)-2 and not pre_action_terminal:
             reward += TERMINALS[reason]
         total += gamma**step * reward
         uncertainty += gamma**step * .05 * unseen
+    if pre_action_terminal:
+        total += gamma ** (len(frames) - 1) * TERMINALS[reason]
     return total, uncertainty
 
 
@@ -65,7 +68,8 @@ def episode_metrics(episode, geometry):
         positive += change > 1e-8
         zero += abs(change) <= 1e-8
     if passive:
-        discounted, uncertainty = native_return(frames, summary["terminal_reason"], geometry)
+        discounted, uncertainty = native_return(frames, summary["terminal_reason"], geometry,
+                                                pre_action_terminal=summary.get("pre_action_terminal", False))
         e75 = summary["road_speeds"].get("E75", [None,0])[1] * .1
     else:
         discounted, uncertainty = summary["discounted_return"], 0.

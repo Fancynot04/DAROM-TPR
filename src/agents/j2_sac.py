@@ -79,7 +79,7 @@ class J2SAC:
         for target, online in zip(self.target_critic.parameters(), self.critic.parameters()):
             target.lerp_(online, self.config.tau)
 
-    def update(self, batch):
+    def update_critic(self, batch):
         mask = batch["lateral_mask"]
         current_action = effective_action(batch["action"], mask)
         target = self.td_target(batch)
@@ -88,7 +88,18 @@ class J2SAC:
         critic_grad = _backward(q1_loss + q2_loss, self.critic_optimizer, self.critic.parameters(), 10.0)
         self.critic_optimizer.step()
         self.soft_update_target()
+        with torch.no_grad():
+            td = (torch.stack((q1, q2)) - target).abs()
+            return {
+                "q1_loss": float(q1_loss), "q2_loss": float(q2_loss),
+                "q1_mean": float(q1.mean()), "q2_mean": float(q2.mean()),
+                "target_mean": float(target.mean()), "td_abs_mean": float(td.mean()),
+                "td_abs_max": float(td.max()), "critic_grad_norm": float(critic_grad),
+            }
 
+    def update(self, batch):
+        mask = batch["lateral_mask"]
+        critic_metrics = self.update_critic(batch)
         self.critic.requires_grad_(False)
         try:
             sample, active = self._policy_sample(batch["actor_obs"], mask, batch.get("bounds"))
@@ -113,12 +124,11 @@ class J2SAC:
         if not isfinite(alpha) or alpha <= 0:
             raise RuntimeError("Non-finite or zero J2 SAC alpha")
         return {
-            "q1_loss": float(q1_loss.detach()), "q2_loss": float(q2_loss.detach()),
-            "q1_mean": float(q1.detach().mean()), "q2_mean": float(q2.detach().mean()), "target_mean": float(target.mean()),
+            **critic_metrics,
             "actor_loss": float(actor_loss.detach()), "alpha_loss": float(alpha_loss.detach()), "alpha": alpha,
             "lon_log_prob": lon_log_prob, "lat_log_prob": lat_log_prob,
             "lon_entropy": -lon_log_prob, "lat_entropy": -lat_log_prob if lat_log_prob is not None else None,
             "lon_output_grad_norm": lon_grad, "lat_output_grad_norm": lat_grad, "encoder_grad_norm": float(encoder_grad),
-            "actor_grad_norm": float(actor_grad), "critic_grad_norm": float(critic_grad), "alpha_grad_norm": float(alpha_grad),
+            "actor_grad_norm": float(actor_grad), "alpha_grad_norm": float(alpha_grad),
             "lateral_batch_count": lat_count,
         }

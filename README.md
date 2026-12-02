@@ -186,15 +186,91 @@ tanh 和静态合法域映射后的区间概率，按有效决策数归一化，
 行为，`summary.json`、`effectiveness/` 和 `fit.json` 分别记录回合、
 物理事件及逐轮离线指标。混淆矩阵按真实类别分行，顺序为右、保持、左。
 
-后续 SAC 可在新建同 variant、启用 First-Legal 的训练器后，执行以下初始化。
-actor.pt 只包含 Actor 权重与接口元数据，SAC 的 Critic 和优化器使用新建状态。
+#### DAgger-4 初始化与分阶段 SAC
 
-```python
-from src.j2_bc import load_actor
-bc_actor, metadata = load_actor("models_experiments/bc-reproduce-A/actor.pt")
-assert trainer.actor.variant == metadata["variant"]
-trainer.actor.load_state_dict(bc_actor.state_dict(), strict=True)
+`--actor-init` 接受 First-Legal BC／DAgger 的 Actor-only 导出，并校验
+Actor 类型、网络布局、观察版本、归一化配置及动作合同。它与
+`--resume`、`--init-weights` 互斥。Critic、Target Critic、三个
+优化器和熵温度沿用 SAC 的全新初始化。输出 `config.json` 和
+`checkpoints.jsonl` 记录权重来源、文件与 Actor 状态 SHA-256、
+确定性与固定 RNG 采样的动作差值。传入 `--steps 0` 可以只导出
+`step-0.pt`，有效环境交互为零。
+
+`--prefill-steps` 启用冻结 Actor 的真实交互。预填充默认
+`--prefill-policy sampled`，也可显式选择 `deterministic`。
+Replay 写入 First-Legal 映射且按周期屏蔽后的请求。恰好收满
+指定步数后，暂停环境推进并执行 `--critic-warmup-updates` 次
+Twin-Q 更新及 Polyak 更新。冻结检查覆盖 Actor 参数和缓冲、
+Actor 与温度优化器状态槽、熵温度。之后恢复联合 SAC。
+每条非任务终止 Replay 转移跨一个 0.1 秒步，环境奖励保持即时值，
+bootstrap 只乘一次 γ。横向熵与梯度只在有效横向决策上启用。
+两个阶段的预算默认均为零，沿用原训练日程。
+
+以下命令分别运行两个 100k 训练组。长实验按项目规则确认后在远程执行。
+`CFG` 指归档 Medium-44002 配置，`SUMO` 指 SUMO 1.18.0，
+`OUT` 为新输出根目录，`PY` 为服务器上的现有 Python。
+
+```bash
+common=(--variant A --config "$CFG" --sumo-binary "$SUMO"
+  --route-sha256 db24047f487ceb752d5dbe36e158d849bf3743994906b424d11eb89ad94b07de
+  --seed 42 --device cuda:0 --torch-threads 1 --critic-mode live --steps 100000
+  --legal-actions --reward-version j2_first_legal_terminal_c5cc6f --gamma 0.999
+  --learning-rate 0.00003 --tau 0.005 --initial-alpha 0.01
+  --replay-capacity 1000000 --batch-size 512 --train-every 1 --learning-starts 5000
+  --prefill-steps 5000 --prefill-policy sampled --critic-warmup-updates 2000
+  --checkpoint-every 10000)
+"$PY" -B -m src.j2_training train "${common[@]}" --output "$OUT/SAC-Scratch"
+"$PY" -B -m src.j2_training train "${common[@]}" --output "$OUT/DAgger-SAC" \
+  --actor-init models_experiments/j2-65ef0e-DAgger4/actor.pt
 ```
+
+正式研究运行器会在推进训练前核对第 0 步与 65ef0e 的归档终局，
+然后在 0／10k／20k／50k／100k 评估确定性与采样驾驶，并按开发
+集终局触发退化暂停。固定 50 例与原留出 20 例用于选模，65ef0e 的
+52201–52220 独立列为已知集。选模后才抽取新 20 例。两个 SAC 组
+共用相同采样机制，采样初始方差由各自初始化权重决定。
+
+```bash
+"$PY" -B -u -m scripts.j2_dagger_sac_study --output "$OUT/study" \
+  --traffic "$TRAFFIC" --sumo-binary "$SUMO" \
+  --actor models_experiments/j2-65ef0e-DAgger4/actor.pt \
+  --development-reference "$DEVELOPMENT_REFERENCE" --source-manifest "$SOURCE_MANIFEST"
+```
+
+`TRAFFIC` 是归档的固定 50 例与训练输入树。参考清单由 65ef0e
+`study/metrics.jsonl` 中的 DAgger4／G4 行提取，每例包含
+`seed`、`route`、`config`、`reason`。运行器逐例核对归档
+路由哈希，并记录重建配置的实际哈希。源快照附带
+`source.json` 与 `snapshot.sha256`。已完成实验的
+`final-seeds.json` 可通过 `--final-seeds` 重放。
+冻结 DAgger-4 开发结果对应 DAgger-SAC 的 0 步节点。原始日志记录
+请求、合法映射与物理执行，`training-curve.csv` 汇总更新，
+`episodes.csv` 与 `paired.csv` 支持按种子复核比较。
+
+#### C2 固定 Replay 的 Critic 预训练
+
+`python -B -m scripts.j2_c2_replay` 提供 `recover`、`build` 和 `supplement`。
+历史专家和学生回合按归档请求重放，核对训练种子、路由、二进制、动作、奖励、
+终止和执行回执后，通过原 `J2Collector` 写入 Replay。Shadow 专家文件只用于
+确认历史来源。单独的评估种子及路由排除表适用于所有训练输入。
+
+```bash
+python -B -m src.j2_critic_pretrain --actor models_experiments/j2-65ef0e-DAgger4/actor.pt \
+  --dataset "$REPLAY" --output "$OUT" --device cuda:0 --seed 42 --updates 10000
+```
+
+每组以相同随机种子初始化 live Twin-Q，使用现有一步 TD Loss、batch 512、
+Polyak `tau=0.005` 和 `gamma=0.999`。Actor 和温度固定，保存第
+0／2,000／5,000／10,000 次更新的权重、Critic 优化器和 Replay 哈希。
+默认均匀采样。传 `--stratified` 可启用分层采样，
+`--quotas` 接收各类别的 JSON 比例，`--per-episode` 控制每批次的分层配额上限。
+每批记录实际类别数量、强制分层数量和独立 Replay 槽位数。
+
+`scripts.j2_c2_evaluate` 用同一组冻结 DAgger-4 后续分支比较各组。
+只按已知状态选候选，在独立状态上核验动作排序和碰撞终止残差。
+`scripts.j2_c2_finetune` 读取独立对照的通过记录与匹配 Replay 哈希，
+保留在线及目标 Critic 和 Critic Adam 状态。Actor、温度使用新建优化器，
+初始温度沿用预训练，进入 SAC 后恢复自适应。
 
 #### V2 专家与碰撞诊断
 

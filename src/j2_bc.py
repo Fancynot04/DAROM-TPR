@@ -184,13 +184,17 @@ def architecture(variant):
 
 def load_actor(path):
     state = torch.load(path, weights_only=True, map_location="cpu")
+    return actor_from_state(state), state
+
+
+def actor_from_state(state):
     if state["format"] != FORMAT or state["contract"] != contract():
         raise ValueError("Incompatible BC actor contract")
     if state["architecture"] != architecture(state["variant"]):
         raise ValueError("Incompatible BC architecture")
     actor = J2Actor(state["variant"])
     actor.load_state_dict(state["actor"], strict=True)
-    return actor.eval(), state
+    return actor.eval()
 
 
 def main():

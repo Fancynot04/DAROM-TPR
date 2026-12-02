@@ -17,19 +17,24 @@ from src.experiment_tracking import sha256
 from src.j2_effectiveness_evaluate import rollout
 from src.j2_first_legal import map_proposal
 from src.j2_bc_expert import EXPERTS, PilotEnv, contract
-from src.j2_bc import load_actor
+from src.j2_bc import FORMAT, actor_from_state
+from src.j2_checkpoint import read_checkpoint
+from src.j2_first_legal import ACTION_VERSION
 from src.j2_lane_effectiveness import evaluate_archives, rows, write
 from src.j2_driving_behavior import topology_transitions
-from src.j2_training import policy_action
+from src.j2_training import _policy_from_checkpoint, policy_action
 
 
-def run(config, binary, output, route_sha, split, checkpoint=None, *, expert="v1", shadow_expert=None, diagnostic=False, expert_component=None):
+def run(config, binary, output, route_sha, split, checkpoint=None, *, expert="v1", shadow_expert=None,
+        diagnostic=False, expert_component=None, sample_seed=None, policy_stats=False):
     if shadow_expert and not checkpoint:
         raise ValueError("Shadow expert requires a driving Actor")
     if expert_component and (not checkpoint or expert_component not in ("longitudinal", "lateral") or split != "eval"):
         raise ValueError("Crossed control requires a frozen evaluation Actor and one expert component")
     if expert_component and shadow_expert:
         raise ValueError("Shadow diagnostics require the Actor driving both components")
+    if sample_seed is not None and (checkpoint is None or split != "eval" or expert_component):
+        raise ValueError("Policy sampling requires a complete Actor driving the evaluation")
     label, rules, request = EXPERTS[expert]
     history = np.zeros((20, 2), dtype=np.float32)
     output.mkdir(parents=True, exist_ok=False)
@@ -40,12 +45,23 @@ def run(config, binary, output, route_sha, split, checkpoint=None, *, expert="v1
         raise ValueError("Invalid dataset role or reserved evaluation seed")
     actor = None
     if checkpoint:
-        actor, metadata = load_actor(checkpoint)
-        if seed in metadata["fit_seeds"] or route_sha in metadata["fit_routes"]:
-            raise ValueError("Evaluation case overlaps the fitted dataset")
+        metadata = read_checkpoint(checkpoint)
+        if metadata.get("format") == FORMAT:
+            actor = actor_from_state(metadata)
+            if seed in metadata["fit_seeds"] or route_sha in metadata["fit_routes"]:
+                raise ValueError("Evaluation case overlaps the fitted dataset")
+        else:
+            if (split != "eval" or metadata.get("kind") != "evaluation"
+                    or metadata.get("action_version") != ACTION_VERSION or metadata.get("reward_version") != PilotEnv.reward_version
+                    or metadata.get("sac", {}).get("gamma") != .999):
+                raise ValueError("Expected a c5cc6f First-Legal SAC evaluation checkpoint with gamma=0.999")
+            actor, _ = _policy_from_checkpoint(metadata, "cpu", None)
+        if sample_seed is not None:
+            torch.manual_seed(sample_seed)
     samples, pending = [], {}
     counts = Counter()
     e75_speeds = []
+    latent_stds = [[], []]
     discounted = 0.
 
     def decide(frame):
@@ -71,7 +87,12 @@ def run(config, binary, output, route_sha, split, checkpoint=None, *, expert="v1
                 proposal[1] = 5. * direction
             return map_proposal(frame, proposal)
         if actor is not None:
-            mapped = policy_action(actor, frame, "cpu", deterministic=True)
+            sampling = {} if diagnostic or policy_stats else None
+            mapped = policy_action(actor, frame, "cpu", deterministic=sample_seed is None, diagnostics=sampling)
+            if diagnostic:
+                pending["diagnostic"]["sampling"] = sampling
+            if policy_stats:
+                pending["latent_std"] = sampling["latent_std"]
             if shadow_expert:
                 a, d, valid = EXPERTS[shadow_expert][2](env, frame)
                 probe = replace(frame, mapping_log={})
@@ -99,6 +120,10 @@ def run(config, binary, output, route_sha, split, checkpoint=None, *, expert="v1
         discounted += .999 ** frame.observation.active_step * result.reward
         if not result.advanced:
             return
+        if policy_stats and actor is not None:
+            for dim, std in enumerate(pending["latent_std"]):
+                if dim == 0 or frame.lateral_mask:
+                    latent_stds[dim].append(std)
         if expert_component or shadow_expert:
             history[1:] = history[:-1].copy()
             history[0] = result.action
@@ -139,6 +164,11 @@ def run(config, binary, output, route_sha, split, checkpoint=None, *, expert="v1
                    overtakes=sum(bool(m["passed"]) for m in rows(folder, "maneuvers")))
     if expert_component:
         summary.update(expert_component=expert_component, component_expert=label)
+    if sample_seed is not None:
+        summary["sample_seed"] = sample_seed
+    if policy_stats and actor is not None:
+        summary["latent_std"] = [dict(mean=float(np.mean(values)), min=min(values), max=max(values), n=len(values))
+                                 if values else None for values in latent_stds]
     if actor is None:
         with gzip.open(output / "samples.jsonl.gz", "wt") as stream:
             for row in samples:
@@ -159,9 +189,12 @@ def main():
     p.add_argument("--expert-component", choices=("longitudinal", "lateral"))
     p.add_argument("--shadow-expert", choices=EXPERTS)
     p.add_argument("--diagnostic", action="store_true")
+    p.add_argument("--sample-seed", type=int)
     a = p.parse_args()
     torch.set_num_threads(1)
-    run(a.config, a.sumo_binary, a.output, a.route_sha256, a.split, a.checkpoint, expert=a.expert, shadow_expert=a.shadow_expert, diagnostic=a.diagnostic, expert_component=a.expert_component)
+    run(a.config, a.sumo_binary, a.output, a.route_sha256, a.split, a.checkpoint, expert=a.expert,
+        shadow_expert=a.shadow_expert, diagnostic=a.diagnostic, expert_component=a.expert_component,
+        sample_seed=a.sample_seed)
 
 
 if __name__ == "__main__":
