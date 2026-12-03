@@ -49,6 +49,8 @@ class J2CommonWorld(SumoWorld):
         seed = int(_option(root, "random_number/seed"))
         super().__init__(seed=seed, route_file=route)
         self.config_seed = seed
+        self.snapshot_diagnostics = False
+        self.reload_on_reset = False
 
         hashes = dict(line.split(maxsplit=1)[::-1] for line in (FROZEN / "SHA256SUMS").read_text().splitlines()
                       if line.strip())
@@ -120,6 +122,13 @@ class J2CommonWorld(SumoWorld):
         }
 
     def start(self):
+        if self.conn is not None:
+            if not self.reload_on_reset:
+                raise RuntimeError("J2 SUMO process is already running")
+            command = self.runtime["command"]
+            self.conn.load(command[1:])
+            return self._validate_start(command)
+
         version = subprocess.check_output([str(self.binary), "--version"], text=True, timeout=10)
         banner = version.splitlines()[0]
         if not re.search(r"\bVersion 1\.18\.0(?:\s|$)", banner):
@@ -134,11 +143,17 @@ class J2CommonWorld(SumoWorld):
         command = [str(self.binary), "-c", str(self.config), "--net-file", str(self.net_file),
                    "--route-files", str(self.route_file), "--additional-files", str(additional),
                    "--seed", str(self.seed), "--no-step-log", "true"]
+        if self.snapshot_diagnostics:
+            command.extend(("--save-state.rng", "true", "--save-state.precision", "17",
+                            "--error-log", str(folder / "sumo-errors.log")))
         if self.lanechange_output is not None:
             command.extend(["--lanechange-output", str(self.lanechange_output),
                             "--lanechange-output.started", "true", "--lanechange-output.ended", "true"])
         traci.start(command, label=self.label)
         self.conn = traci.getConnection(self.label)
+        return self._validate_start(command)
+
+    def _validate_start(self, command):
         try:
             simulation = self.conn.simulation
             live_version = self.conn.getVersion()[1]
@@ -213,6 +228,14 @@ class J2CommonEnv(DrivingEpisode):
 
     def make_world(self, seed):
         return self.j2_world
+
+    def _prepare_reset(self):
+        if self.j2_world.reload_on_reset and self.j2_world.conn is not None:
+            if self._driving_recorder is not None:
+                raise RuntimeError("In-process reload requires a dedicated search worker")
+            self._observation_snapshot = None
+        else:
+            super()._prepare_reset()
 
     def reset(self, seed=None):
         config_seed = self.j2_world.config_seed

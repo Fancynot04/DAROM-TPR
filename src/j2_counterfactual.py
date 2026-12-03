@@ -203,6 +203,26 @@ def event_links(intent, events, requests, maneuvers):
                                       if row["maneuver_id"] == candidate.get("maneuver_id")), None))
 
 
+def replay_prefix(collector, prefix, *, fingerprint=True):
+    """Replay raw actions from reset and fingerprint the observable transitions."""
+    env = collector.env
+    collector.reset()
+    episode = env.controllers[EGO].execution._episode_id
+    evidence_hash = sha256() if fingerprint else None
+    for action in prefix:
+        frame = env.decision_frame()
+        result = collector.step(frame, action)
+        if evidence_hash is not None:
+            evidence = normalize_ids(dict(state=actor_frame(frame), action=result.raw_action.tolist(),
+                                          intent=result.info["lateral_control_intent"],
+                                          events=result.info["lateral_control_events"],
+                                          reward=result.reward, terminal=result.info["terminal_reason"]), episode)
+            evidence_hash.update(canonical(evidence))
+        if result.done:
+            return evidence_hash.hexdigest() if evidence_hash else None, terminal_outcome(result, frame)
+    return evidence_hash.hexdigest() if evidence_hash else None, None
+
+
 def branch_run(case, output, binary, prefix, actor, treatment, checkpoint_environment=None):
     output.mkdir()
     driving = DrivingEvaluation(output / "driving")
@@ -216,25 +236,12 @@ def branch_run(case, output, binary, prefix, actor, treatment, checkpoint_enviro
         env = _make_env(args, driving_evaluation=driving)
     collector = J2Collector(env)
     extras, steps = {}, []
-    prefix_evidence = sha256()
     start = perf_counter()
     terminal, intent = None, None
-    preceding_terminal = None
     prestate, split_reasons = None, []
     try:
-        collector.reset()
+        prefix_hash, preceding_terminal = replay_prefix(collector, prefix)
         episode = env.controllers[EGO].execution._episode_id
-        for action in prefix:
-            frame = env.decision_frame()
-            result = collector.step(frame, action)
-            evidence = normalize_ids(dict(state=actor_frame(frame), action=result.raw_action.tolist(),
-                                          intent=result.info["lateral_control_intent"],
-                                          events=result.info["lateral_control_events"],
-                                          reward=result.reward, terminal=result.info["terminal_reason"]), episode)
-            prefix_evidence.update(canonical(evidence))
-            if result.done:
-                preceding_terminal = terminal_outcome(result, frame)
-                break
         replay_elapsed = perf_counter() - start
         station = RouteStation(env.lane_network, env.route_lane_plans[EGO])
         if preceding_terminal is None:
@@ -296,7 +303,7 @@ def branch_run(case, output, binary, prefix, actor, treatment, checkpoint_enviro
                   preceding_terminal=preceding_terminal, intent=intent, **links)
     state_hashes = {part: digest(value) for part, value in prestate.items()} if prestate else {}
     evidence = dict(prestate_hash=digest(prestate) if prestate else None, prestate_section_hashes=state_hashes,
-                    prefix_replay_hash=prefix_evidence.hexdigest(), split_reasons=split_reasons,
+                    prefix_replay_hash=prefix_hash, split_reasons=split_reasons,
                     branch_hash=digest(normalize_ids(branch, episode)), traffic_seed=env.j2_world.seed,
                     replay_seconds=replay_elapsed, verification_seconds=verification_elapsed,
                     intervention_seconds=branch_elapsed, close_seconds=close_elapsed,

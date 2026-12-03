@@ -416,10 +416,13 @@ class DrivingEpisode:
     def make_world(self, seed):
         raise NotImplementedError
 
+    def _prepare_reset(self):
+        self.close()
+
     def reset(self, seed=42):
         """等待 Ego 入网并初始化观测。"""
 
-        self.close()
+        self._prepare_reset()
 
         trips = {trip.attrib["id"]: trip.attrib for trip in ElementTree.parse(self.route_file).iter("trip")}
         self.target_exits = {ego_id: trips[ego_id]["to"] for ego_id in self.AGENTS}

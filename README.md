@@ -81,6 +81,35 @@ python -B -m src.j2_paired_evaluate --cases conf/j2-paired-seed44.json \
 python -m src.j2_native_evaluate --traffic /path/to/traffic --sumo-binary /path/to/sumo-1.18.0 --seed 22001 --output /path/to/evaluation
 ```
 
+### J2 独立分支与纯 UCT
+
+`src.j2_branch_validate` 从 First 200k 的逐步动作日志重建分支前态，在独立 SUMO 进程比较原始推进、从 reset 完整重放、同一搜索进程完整重载或使用快照的逐步结果。它保留 SUMO 的 XML 快照、原始模式和恢复后的模式、每种分支的轨迹、事件及首次偏差。连续物理量采用 SI 单位下的绝对容差 `1e-6`，观测张量用 `1e-5`，时间戳用 `1e-9 s`，环境奖励用 `1e-8`。ID、道路、车道和事件类别逐项匹配。快照以 RNG 开启、精度 17 保存。SUMO 1.18.0 在已验证样本中恢复了不同的横向运动和背景发车，纯 UCT 入口使用完整重放。
+
+```bash
+python -B -m src.j2_branch_validate \
+  --traffic /path/to/first/traffic --history /path/to/first/A/eval/200000 \
+  --sumo-binary /path/to/sumo-1.18.0 --output /path/to/new/branch-check
+```
+
+`src.j2_mcts` 是无观测延迟、同 SUMO 模型推演的理想化规划基线。它从实时 TraCI 计算合法动作和有限时域回报。真实驾驶和搜索共享同一宏动作执行函数与 First 的路线感知 Stalled 终止，每 0.5 s 选择一次联合动作，纵向候选为 `−4/−2/0/+1/+2 m/s²`，横向执行器编码为 `−5/0/+5`。每个宏动作重发五次纵向请求，第一拍提交横向意图，遇终止提前结束。搜索用单独连接和独立随机数，默认 100 次迭代、最多 12 个宏步。根节点按访问数、平均回报、固定动作顺序选取，只用首宏步内的硬安全事件或错过出口拒绝已访问动作。减速并保持 `(−4, 0)` 作为兜底。
+
+每次运行的 `manifest.json` 保存公式、常量、源码和输入指纹。时域截断回报为 `0.5 − clip((已用秒数 + 距 D3 任务终点距离 / 27 m/s + 出口准备代价) / 250 s, 0, 1)`。准备代价为 `6 s × 尚需换道数 × clip(1 − 距 E77 末端距离 / 480 m, 0, 1) × (2 − 间隙比)`。间隙比用目标方向最小前后保险杠净间隙除以 `4 m + 1.4 s × Ego 速度`，截取到 `[0,1]`。无相关周车时取 1。到达回报为 `1 − 0.25 × clip(已用秒数 / 250 s, 0, 1)`，任务失败为 `−1`，UCT 探索常数为 `√2`。输出的 `decisions.jsonl` 记录根统计、首宏步和后续失败、兜底、实际迭代和分段耗时。`steps.jsonl` 记录真实动作、位移、速度与执行事件。`summary.json` 记录终止、安全、物理换道和时间，有效换道保留待评价。
+
+开发种子及归档哈希在 `conf/j2-mcts-development.json`。使用该清单和正式集合之外的 Medium 输入做短闭环或状态剖析。选项 `--replay-backend reload` 通过 TraCI 完整重载原始交通输入并重放每个动作前缀，默认 `fresh` 从新的 SUMO 搜索进程重放。两者均检查恢复的可观测前态和实际驾驶连接。
+
+```bash
+python -B -m src.j2_mcts --traffic /path/to/development-archive \
+  --traffic-index conf/j2-mcts-development.json --sumo-binary /path/to/sumo-1.18.0 \
+  --seed 44001 --iterations 4 --max-decisions 2 --replay-backend reload \
+  --output /path/to/new/development-smoke
+
+python -B -m src.j2_mcts --traffic /path/to/first/traffic \
+  --sumo-binary /path/to/sumo-1.18.0 --seed 22001 \
+  --output /path/to/new/formal-one-seed
+```
+
+完整正式评估用 `--formal-all` 代替 `--seed 22001`，使用 First Medium 22001–22050 的逐 seed 归档。正式启动前以开发集远程测量作为预算依据，按项目规则取得确认。
+
 ## 冻结背景
 
 背景需求由 Antwerp 实测统计分布生成。路网使用 J2 和 44 个 E1 检测器。验证使用官方 libsumo 1.18.0、0.1 s 步长、0.8 m 子车道分辨率和 120 km/h 道路限速。
