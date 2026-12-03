@@ -5,7 +5,7 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 import torch
 
-from src.agents.j2_policy import ACTION_SCALE
+from src.agents.j2_policy import ACTION_SCALE, map_lateral
 from src.agents.j2_replay import DecisionFrame, J2Replay
 from src.j2_implicit_reward import ENTRY_HASHES, J2ImplicitRewardEnv
 
@@ -26,7 +26,7 @@ class LegalFrame(DecisionFrame):
     mapping_log: dict = field(default_factory=dict, compare=False)
 
 
-class FirstLegalEnv(J2ImplicitRewardEnv):
+class LegalDomain:
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.j2_world.runtime["action_version"] = ACTION_VERSION
@@ -45,6 +45,10 @@ class FirstLegalEnv(J2ImplicitRewardEnv):
         return LegalFrame(frame.observation, frame.lateral_mask, bounds)
 
 
+class FirstLegalEnv(LegalDomain, J2ImplicitRewardEnv):
+    pass
+
+
 def map_proposal(frame, action):
     """Map a warmup or policy proposal once, before history, executor and replay."""
     raw = action[1]
@@ -60,11 +64,8 @@ def map_proposal(frame, action):
 def map_sample(sample, active, bounds):
     """The Gaussian head already accounts for tanh in normalized coordinates."""
     lateral = sample.raw_action[:, 1]
-    relative_scale = torch.where(lateral >= 0, bounds[:, 1], -bounds[:, 0]) / ACTION_SCALE
-    lateral = torch.where(active, lateral * relative_scale, 0.)
+    lateral, lat_logp = map_lateral(lateral, sample.log_prob_by_dim[:, 1], active, bounds)
     action = torch.stack((sample.action[:, 0], lateral), dim=1)
-    safe_scale = torch.where(active, relative_scale, 1.)
-    lat_logp = torch.where(active, sample.log_prob_by_dim[:, 1] - safe_scale.log(), 0.)
     return replace(sample, action=action, raw_action=action,
                    log_prob_by_dim=torch.stack((sample.log_prob_by_dim[:, 0], lat_logp), dim=1))
 

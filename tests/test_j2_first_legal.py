@@ -60,7 +60,7 @@ def test_piecewise_derivative_and_density():
     torch.testing.assert_close(lat.grad, slope)
 
 
-@pytest.mark.parametrize("variant", ["A", "B"])
+@pytest.mark.parametrize("variant", ["A", "B", "C-context", "C-full"])
 def test_actor_and_target_support_and_effective_dof(variant):
     torch.manual_seed(5)
     trainer = J2SAC(variant)

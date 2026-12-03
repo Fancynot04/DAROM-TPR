@@ -12,22 +12,24 @@ from time import perf_counter
 import numpy as np
 import torch
 
-from src.agents.j2_policy import ACTION_SCALE, CRITIC_STATE_DIMS, POLICY_WIDTHS, J2Actor
+from src.agents.j2_policy import ACTION_SCALE, CONDITIONAL_VARIANTS, CRITIC_STATE_DIMS, POLICY_WIDTHS, J2Actor
 from src.agents.j2_replay import J2Replay
 from src.agents.j2_sac import J2SAC, J2SACConfig
 from src.envs.control import parse_action
+from src.envs.j2_observation import CONTROL_START
 from src.envs.j2_learning import J2Collector, J2LearningEnv, REWARD_VERSION, TERMINATION_VERSION
 from src.envs.j2_driving_evaluation import DrivingEvaluation
 from src.experiment_tracking import git_metadata, sha256
 from src.j2_checkpoint import (
     episode_traffic, evaluation_payload, final_snapshot_payload, read_checkpoint, require_resume,
-    restore_rng, restore_training, resume_payload, save_checkpoint, training_contract, validate_resume,
+    restore_rng, restore_training, resume_payload, save_checkpoint, training_contract, training_state, validate_resume,
     validate_weights,
 )
 from src.j2_first_legal import ACTION_VERSION as LEGAL_ACTION_VERSION, FirstLegalEnv, LegalFrame, LegalReplay, map_proposal
 from src.j2_historical_reward import (
     HISTORICAL_REWARD_PARAMETERS, HISTORICAL_REWARD_VERSION, J2HistoricalRewardEnv,
 )
+from src.j2_c_rewards import ENVIRONMENTS as C_ENVIRONMENTS, PARAMETERS as C_REWARDS
 from src.j2_implicit_reward import IMPLICIT_REWARD_PARAMETERS, IMPLICIT_REWARD_VERSION, J2ImplicitRewardEnv
 from src.j2_nonlinear_reward import (
     NONLINEAR_REWARD_PARAMETERS, NONLINEAR_REWARD_VERSION, J2NonlinearRewardEnv,
@@ -69,9 +71,23 @@ def _training_source(manifest):
 
 
 @torch.inference_mode()
-def policy_action(actor, frame, device, *, deterministic):
+def policy_action(actor, frame, device, *, deterministic, forced_mapped=None):
     observation = torch.tensor(frame.observation.actor, device=device).unsqueeze(0)
     mask = torch.tensor([frame.lateral_mask], device=device, dtype=torch.bool)
+    if actor.variant in CONDITIONAL_VARIANTS:
+        if not isinstance(frame, LegalFrame):
+            raise ValueError("Conditional policy requires a First-Legal frame")
+        bounds = observation.new_tensor([frame.bounds])
+        if forced_mapped is not None:
+            return actor.conditional_sample(observation, mask, bounds, deterministic=deterministic,
+                                            forced_mapped=observation.new_tensor([forced_mapped]))[0].cpu().numpy()
+        sample = actor(observation, mask, bounds=bounds, deterministic=deterministic)
+        action = sample.action[0].cpu().numpy()
+        active = frame.lateral_mask and frame.bounds[1] > frame.bounds[0]
+        frame.mapping_log.update(before=float(sample.raw_action[0, 1]), after=float(action[1]), bounds=frame.bounds,
+                                 context=frame.observation.actor[CONTROL_START:].tolist(), active=bool(active),
+                                 current_channel=float(action[1] / ACTION_SCALE) if actor.variant == "C-full" else 0.)
+        return action
     action = actor(observation, mask, deterministic=deterministic).raw_action[0].cpu().numpy()
     return map_proposal(frame, action) if isinstance(frame, LegalFrame) else action
 
@@ -179,6 +195,8 @@ def _make_env(args, *, driving_evaluation=None, allow_sumo_seed_override=False):
         driving_evaluation = DrivingEvaluation(args.output / "driving", *driving)
     if parameters is not None:
         env_type = J2R0Env
+    elif getattr(args, "reward_version", None) in C_REWARDS:
+        env_type = C_ENVIRONMENTS[args.reward_version]
     elif getattr(args, "reward_version", None) == HISTORICAL_REWARD_VERSION:
         env_type = J2HistoricalRewardEnv
     elif getattr(args, "reward_version", None) == IMPLICIT_REWARD_VERSION:
@@ -202,12 +220,18 @@ def _resolve_reward(args, checkpoint=None):
     saved_legal = saved.get("action_version") == LEGAL_ACTION_VERSION
     if getattr(args, "legal_actions", None) is None:
         args.legal_actions = saved_legal
-    if args.legal_actions and version != IMPLICIT_REWARD_VERSION:
+    if args.legal_actions and version not in (IMPLICIT_REWARD_VERSION, *C_REWARDS):
         raise ValueError("First-Legal requires the Original First implicit reward")
     if getattr(args, "resume", None) and args.legal_actions != saved_legal:
         raise ValueError("Cannot resume Replay across action domains")
     args.reward_version = version
-    if version == R0_VERSION:
+    if version in C_REWARDS:
+        if not args.legal_actions or cost is not None:
+            raise ValueError("C reward experiments require First-Legal and a fixed reward configuration")
+        if checkpoint and (saved.get("reward_version") != version or saved.get("reward_parameters") != C_REWARDS[version]):
+            raise ValueError("Incompatible C reward checkpoint")
+        args.r0_parameters = None
+    elif version == R0_VERSION:
         if cost is None and saved.get("reward_version") == R0_VERSION:
             cost = saved.get("reward_parameters", {}).get("time_cost_per_second")
         if cost is None:
@@ -257,11 +281,22 @@ def _resolve_training(args, state):
         raise ValueError("Pause episode must be beyond the completed episode count")
     if getattr(args, "replay_final_only", None) is None:
         args.replay_final_only = saved.get("scheduling", {}).get("replay_final_only", False)
+    args.archive_nodes = getattr(args, "archive_nodes", None)
+    if args.archive_nodes is None:
+        args.archive_nodes = saved.get("scheduling", {}).get("archive_nodes", False)
+    if args.archive_nodes and not args.replay_final_only:
+        raise ValueError("--archive-nodes requires --replay-final-only")
     if args.replay_final_only and args.pause_after_episode is not None:
         raise ValueError("Final-only Replay requires reaching the requested step budget")
     values = {**asdict(J2SACConfig()), **saved.get("sac", {})}
     values.update({key: getattr(args, key) for key in values if getattr(args, key) is not None})
     allowed_gamma = (.99, .995) if getattr(args, "r0_parameters", None) is not None else (.99,)
+    if getattr(args, "reward_version", None) in C_REWARDS:
+        if args.variant != "C-full" or args.critic_mode != "live":
+            raise ValueError("Paired reward experiments require C-full with the live Critic")
+        allowed_gamma = (.999,)
+        if values["gamma"] != .999:
+            raise ValueError("Paired reward experiments require gamma=0.999")
     if values["gamma"] not in allowed_gamma:
         raise ValueError("J2 legacy requires gamma=0.99; R0 also supports explicit gamma=0.995")
     return J2SACConfig(**values)
@@ -351,6 +386,18 @@ def _run_training(args, trainer, replay, env, collector, rng, progress, contract
                     _write_eval_checkpoint(args.output / f"step-{committed}.pt", trainer,
                                            {**progress, "steps": committed}, env, args.seed, checkpoint_log)
 
+                    if args.archive_nodes and committed < args.steps:
+                        node = committed // interval
+                        payload = training_state(trainer, {**progress, "steps": committed}, contract,
+                                                 env.j2_world.runtime, rng, args.device)
+                        payload.update(kind="analysis_snapshot", episode_boundary=False,
+                                       replay_size=len(replay), lateral_due_count=replay.lateral_count,
+                                       replay_rng=replay.rng.bit_generator.state)
+                        if node in (1, 3):
+                            payload["replay"] = replay.state_dict()
+                        evidence = save_checkpoint(args.output / f"training-{committed}.pt", payload)
+                        _append_json(checkpoint_log, dict(event="archive_node", step=committed, **evidence))
+
             if result.done or steps == args.steps:
                 summary = episode_log.summary(env, progress["episodes"] + 1, steps)
                 summary["traffic_seed"] = env.j2_world.seed
@@ -402,6 +449,8 @@ def train(args):
         require_resume(state)
     _resolve_reward(args, state if args.resume else None)
     cfg = _resolve_training(args, state)
+    if args.variant in CONDITIONAL_VARIANTS and not args.legal_actions:
+        raise ValueError("Conditional policy requires --legal-actions")
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -417,6 +466,8 @@ def train(args):
         env.j2_world.runtime["max_active_steps"] = env.max_active_steps
         contract = training_contract(trainer, env, args.seed, args.checkpoint_every, args.device,
                                      replay_final_only=args.replay_final_only)
+        if args.archive_nodes:
+            contract["scheduling"]["archive_nodes"] = True
         progress = _initial_progress(args.checkpoint_every)
         load_evidence = None
         if checkpoint_path:
@@ -466,7 +517,7 @@ def evaluation_record(args, checkpoint, env):
         "training_steps": checkpoint["progress"]["steps"],
         "training_reward_version": checkpoint.get("reward_version"),
         "training_action_version": checkpoint.get("action_version"),
-        "evaluation_legal_actions": isinstance(env, FirstLegalEnv),
+        "evaluation_legal_actions": isinstance(env, (FirstLegalEnv, *C_ENVIRONMENTS.values())),
         "training_max_active_steps": contract.get("max_active_steps", checkpoint.get("runtime", {}).get("max_active_steps")),
         "evaluation_seed": runtime["seed"],
         "evaluation_max_active_steps": env.max_active_steps,
@@ -518,7 +569,7 @@ def main():
         command.add_argument("--route-sha256")
         command.add_argument("--reward-version", choices=(REWARD_VERSION, R0_VERSION, SPEED_STALLED_VERSION,
                                                           HISTORICAL_REWARD_VERSION, NONLINEAR_REWARD_VERSION,
-                                                          IMPLICIT_REWARD_VERSION))
+                                                          IMPLICIT_REWARD_VERSION, *C_REWARDS))
         command.add_argument("--legal-actions", action=argparse.BooleanOptionalAction, default=None,
                              help="Use the zero-centered static action domain with j2_reward_implicit_v2")
         command.add_argument("--time-cost-per-second", type=float)
@@ -544,6 +595,8 @@ def main():
             command.add_argument("--max-active-steps", type=int, help="Task time limit (default 2,500; smaller for diagnostics)")
             command.add_argument("--pause-after-episode", type=int, help="Exit after saving this completed episode")
             command.add_argument("--trace-resume", action="store_true", help="Log observations and replay sample slots")
+            command.add_argument("--archive-nodes", action=argparse.BooleanOptionalAction, default=None,
+                                 help="Archive training states at each interval and Replay at nodes 1 and 3")
             command.add_argument("--replay-final-only", action=argparse.BooleanOptionalAction, default=None,
                                  help="Save Replay and optimizer state only at the final step budget")
             for key, value in asdict(J2SACConfig()).items():

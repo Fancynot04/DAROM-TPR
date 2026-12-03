@@ -13,6 +13,7 @@ from src.j2_implicit_reward import SplitDistance
 from src.j2_checkpoint import read_checkpoint
 from src.j2_first_evaluation import evaluate_episode
 from src.j2_lane_effectiveness import evaluate_archives, write
+from src.agents.j2_policy import POLICY_WIDTHS
 from src.j2_training import (
     EpisodeLog, evaluation_record, _append_json, _make_env, _policy_from_checkpoint, _resolve_reward, policy_action,
 )
@@ -106,7 +107,7 @@ def main():
         parser.add_argument(f"--{option}", type=Path, required=True)
     parser.add_argument("--route-sha256")
     parser.add_argument("--source-manifest", type=Path)
-    parser.add_argument("--variant", choices=("A", "B"))
+    parser.add_argument("--variant", choices=POLICY_WIDTHS)
     parser.add_argument("--legal-actions", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--counterfactual", action="store_true", help="Replay eligible observed LC decisions")
     parser.add_argument("--counterfactual-limit", type=int, help="Maximum new pairs per episode")

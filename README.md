@@ -44,7 +44,9 @@ R0 通过 `--reward-version j2_reward_r0_v1 --time-cost-per-second <每秒成本
 
 First-Legal-A/B 在上述隐式奖励下增加训练参数 `--legal-actions`。新训练默认沿用 Original。评估和完整恢复默认读取 checkpoint 的动作版本，跨版本 Replay 会被拒绝。合法域只读取当前物理道路和 passenger 邻道许可。每个符号半轴以零点为中心缩放，禁止方向压入 KEEP 区间，内部道路及双侧禁止时横向固定为零。SAC 在原归一化坐标下修正横向密度，仅在可自由选择横向动作的决策帧计入横向熵。逐步日志 `legal_mapping` 保存映射前后值与边界，回合日志按横向决策帧统计方向及越界率，越界率分母为该阶段非零方向意图数。配对评估的 `common-arrivals.json` 记录同场景共同到达时的 B 减 A 速度及旅行时间差。反事实评价仍需启用 `--counterfactual`，只覆盖有证据的已发生事件。
 
-独立入口为 `python -B -m src.j2_training`，子命令为 `train` 和 `evaluate`。训练需要指定 `--variant A` 或 `--variant B`、`--steps`、冻结场景 `--config`、官方 SUMO 1.18.0 的 `--sumo-binary` 和新的 `--output` 目录。归档场景同时需要 `--route-sha256`。评估使用同样的场景参数和 `--checkpoint`，取对应 Actor 的确定性动作。输出包含逐步执行日志、训练更新日志、回合指标与 checkpoint。 [训练入口源码](src/j2_training.py)
+C-context 和 C-full 在 First-Legal 域中先确定横向动作，再生成纵向动作。两者共享 7 维条件布局，C-context 将当前动作通道固定为零。[DAROM-C 字段审计、训练命令与验证](docs/j2_conditional_policy.md)
+
+独立入口为 `python -B -m src.j2_training`，子命令为 `train` 和 `evaluate`。训练需要指定 `--variant`（A、B、C-context 或 C-full）、`--steps`、冻结场景 `--config`、官方 SUMO 1.18.0 的 `--sumo-binary` 和新的 `--output` 目录。归档场景同时需要 `--route-sha256`。评估使用同样的场景参数和 `--checkpoint`，取对应 Actor 的确定性动作。输出包含逐步执行日志、训练更新日志、回合指标与 checkpoint。 [训练入口源码](src/j2_training.py)
 
 模型训练种子 `--seed` 默认是 42。每个训练回合的 SUMO 种子为模型训练种子加从 0 开始的回合索引，默认依次为 42、43、44……。训练复用指定的交通路线与出发计划文件，评估继续使用各自场景配置中的 SUMO 种子。
 

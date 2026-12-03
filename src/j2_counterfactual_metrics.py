@@ -80,7 +80,14 @@ def branch_metrics(branch, intervals, dt, roles):
              for name in ("collisions", "emergency_stops", "teleports")}
     distance = prefix_distance([row["ego"] for row in segment[:-1]], dt)
     station = None if flags["teleports"] else delta(trace, "route_station_m", end)
+    acceleration = [s.get("acceleration_mps2") for s in branch.get("steps", ())[:end]]
+    clearances = [row.get("original_leader_clearance_m") for row in segment]
+    measured = [x for x in clearances if x is not None]
     return dict(executed_intervals=end, valid_time_s=end * dt, integrated_distance_m=distance,
+                average_acceleration_mps2=fsum(acceleration) / end
+                if end and len(acceleration) == end and None not in acceleration else None,
+                observed_pass_of_original_leader=any(x > 0 for x in measured) if measured else None,
+                original_leader_measurements=len(measured),
                 average_speed_mps=distance / (end * dt) if end else None,
                 actual_odometer_delta_m=delta(trace, "odometer_m", end),
                 route_progress_m=station,

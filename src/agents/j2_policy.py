@@ -15,7 +15,22 @@ from src.envs.j2_observation import (
 
 ACTION_SCALE = 5.0
 CRITIC_STATE_DIMS = {"live": CRITIC_DIM, "actor_only": ACTOR_DIM, "live_actor": CRITIC_DIM + CONTROL_START - 3}
-POLICY_WIDTHS = {"A": 256, "B": 160}
+CONDITIONAL_VARIANTS = ("C-context", "C-full")
+CONDITION_DIM = ACTOR_DIM - CONTROL_START + 2
+POLICY_WIDTHS = {"A": 256, "B": 160, **dict.fromkeys(CONDITIONAL_VARIANTS, 160)}
+
+
+def map_lateral(proposal, log_prob, active, bounds):
+    scale = torch.where(proposal >= 0, bounds[:, 1], -bounds[:, 0]) / ACTION_SCALE
+    mapped = torch.where(active, proposal * scale, 0.)
+    correction = torch.where(active, scale, 1.).log()
+    return mapped, torch.where(active, log_prob - correction, 0.)
+
+
+def lateral_condition(observation, active, mapped, variant):
+    current = mapped / ACTION_SCALE if variant == "C-full" else torch.zeros_like(mapped)
+    return torch.cat((observation[:, CONTROL_START:].detach(), active[:, None],
+                      torch.where(active, current, 0.)[:, None]), dim=1)
 
 
 def effective_action(action, lateral_mask):
@@ -69,9 +84,48 @@ class J2Actor(nn.Module):
             self.longitudinal = GaussianHead(width, 1)
             self.lateral = GaussianHead(width, 1)
 
-    def forward(self, observation, lateral_mask, *, deterministic=False):
+        if variant in CONDITIONAL_VARIANTS:
+            # Preserve the B weights and the RNG state used to initialize the Twin-Q.
+            first = self.longitudinal.mlp[0]
+            with torch.random.fork_rng(devices=[]), torch.no_grad():
+                wider = nn.Linear(first.in_features + CONDITION_DIM, width)
+                wider.weight[:, :first.in_features].copy_(first.weight)
+                wider.weight[:, first.in_features:].zero_()
+                wider.bias.copy_(first.bias)
+            self.longitudinal.mlp[0] = wider
+
+    def conditional_sample(self, observation, due, bounds, *, deterministic=False, forced_mapped=None):
+        active = due & (bounds[:, 1] > bounds[:, 0])
+        features = self.encoder(observation)
+        indices = active.nonzero(as_tuple=True)[0]
+        proposal = features.new_zeros(len(features))
+        lat_logp = torch.zeros_like(proposal)
+        if forced_mapped is None:
+            if indices.numel():
+                values, density = self.lateral(features.index_select(0, indices), deterministic)
+                proposal = proposal.index_copy(0, indices, values[:, 0])
+                lat_logp = lat_logp.index_copy(0, indices, density[:, 0])
+            mapped, lat_logp = map_lateral(proposal, lat_logp, active, bounds)
+        else:
+            if not deterministic or ((forced_mapped < bounds[:, 0]) | (forced_mapped > bounds[:, 1])
+                                     | (~active & (forced_mapped != 0))).any():
+                raise ValueError("Invalid fixed lateral intervention")
+            mapped = forced_mapped
+        condition = lateral_condition(observation, active, mapped, self.variant)
+        lon, lon_logp = self.longitudinal(torch.cat((features, condition), dim=1), deterministic)
+        action = torch.stack((lon[:, 0], mapped), dim=1)
+        if forced_mapped is not None:
+            return action
+        raw = torch.stack((lon[:, 0], proposal), dim=1)
+        return PolicySample(raw, action, torch.stack((lon_logp[:, 0], lat_logp), dim=1))
+
+    def forward(self, observation, lateral_mask, *, deterministic=False, bounds=None):
         if observation.ndim != 2 or lateral_mask.shape != observation.shape[:1] or lateral_mask.dtype != torch.bool:
             raise ValueError("J2 Actor expects batched observations and a boolean lateral mask per sample")
+        if self.variant in CONDITIONAL_VARIANTS:
+            if bounds is None:
+                raise ValueError("Conditional policy requires First-Legal bounds")
+            return self.conditional_sample(observation, lateral_mask, bounds, deterministic=deterministic)
         features = self.encoder(observation)
         if self.variant == "A":
             raw, log_prob = self.shared(features, deterministic)

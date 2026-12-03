@@ -81,6 +81,8 @@ def neighbor_sample(vehicle, ego_id, speed, lookahead, *, rear=False):
 
 
 class ImplicitRewards(NonlinearRewards):
+    parameters = IMPLICIT_REWARD_PARAMETERS
+
     def reset(self, ego_ids):
         super().reset(ego_ids)
         self.measurements = {}
@@ -123,8 +125,8 @@ class ImplicitRewards(NonlinearRewards):
         ttc = front["ttc_s"]
         risk = unit_interval(1. - ttc / self.config.ttc_threshold) if ttc is not None else 0.
         values = self.empty()
-        values.update(efficiency=self.efficiency_reward(speed), following=-.1 * risk,
-                      route_preparation=-.01 * weight * location["remaining_lane_changes"])
+        values.update(efficiency=self.efficiency_reward(speed), following=-self.parameters["front_ttc_weight"] * risk,
+                      route_preparation=-self.parameters["remaining_change_cost"] * weight * location["remaining_lane_changes"])
         self.measurements[ego_id] = dict(**location, route_weight=weight, front=front, rear=rear)
         self.following_risks[ego_id] = dict(ttc_risk=risk, following_reward=values["following"])
         request = execution.reward_change

@@ -7,7 +7,7 @@ from math import isfinite, log
 import torch
 from torch import nn
 
-from src.agents.j2_policy import J2Actor, J2TwinQ, effective_action
+from src.agents.j2_policy import CONDITIONAL_VARIANTS, J2Actor, J2TwinQ, effective_action
 
 
 @dataclass(frozen=True)
@@ -46,6 +46,7 @@ def _backward(loss, optimizer, parameters, max_norm):
 class J2SAC:
     def __init__(self, variant, config=J2SACConfig(), device="cpu", *, critic_mode="live"):
         self.config = config
+        self.variant = variant
         self.actor = J2Actor(variant).to(device)
         self.critic = J2TwinQ(critic_mode).to(device)
         self.target_critic = deepcopy(self.critic).eval().requires_grad_(False)
@@ -55,6 +56,9 @@ class J2SAC:
         self.alpha_optimizer = torch.optim.Adam([self.log_alpha], lr=config.learning_rate)
 
     def _policy_sample(self, obs, mask, bounds):
+        if self.variant in CONDITIONAL_VARIANTS:
+            sample = self.actor(obs, mask, bounds=bounds)
+            return sample, mask & (bounds[:, 1] > bounds[:, 0])
         if bounds is None:
             return self.actor(obs, mask), mask
         from src.j2_first_legal import map_sample

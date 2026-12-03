@@ -221,12 +221,17 @@ def branch_run(case, output, binary, prefix, actor, treatment, checkpoint_enviro
     terminal, intent = None, None
     preceding_terminal = None
     prestate, split_reasons = None, []
+    full_episode = case.get("protocol") == "4441f5"
+    reference = actor is None or case.get("longitudinal") == "reference"
+    gamma = (checkpoint_environment or {}).get("gamma", .99)
+    prefix_return = branch_return = 0.
     try:
         collector.reset()
         episode = env.controllers[EGO].execution._episode_id
-        for action in prefix:
+        for index, action in enumerate(prefix):
             frame = env.decision_frame()
             result = collector.step(frame, action)
+            prefix_return += gamma ** index * result.reward
             evidence = normalize_ids(dict(state=actor_frame(frame), action=result.raw_action.tolist(),
                                           intent=result.info["lateral_control_intent"],
                                           events=result.info["lateral_control_events"],
@@ -250,20 +255,35 @@ def branch_run(case, output, binary, prefix, actor, treatment, checkpoint_enviro
         branch_start = perf_counter()
         verification_elapsed = branch_start - start - replay_elapsed
         if not split_reasons:
-            for index in range(round(max(HORIZONS) / DT)):
+            limit = env.max_active_steps + 1 if full_episode else round(max(HORIZONS) / DT)
+            for index in range(limit):
                 frame = env.decision_frame()
                 extras[index] = watched_sample(env, leader)
-                proposal = (policy_action(actor, frame, "cpu", deterministic=True).tolist() if actor is not None
-                            else [reference_acceleration(env), None])
+                fixed = not full_episode or index < 200
                 lateral = 5. * treatment if index == 0 else 0.
+                if reference:
+                    if not fixed:
+                        vehicle = env.world.conn.vehicle
+                        return_right = (frame.lateral_mask and vehicle.getRoadID(EGO) in ("E76", "E77")
+                                        and vehicle.getLaneIndex(EGO) > 0 and frame.observation.actor[0] < 380)
+                        lateral = -5. if return_right else 0.
+                    proposal = [reference_acceleration(env), None]
+                else:
+                    proposal = policy_action(actor, frame, "cpu", deterministic=True,
+                                             forced_mapped=lateral if fixed else None).tolist()
+                    if not fixed:
+                        lateral = proposal[1]
                 result = collector.step(frame, (proposal[0], lateral))
+                exponent = index if result.advanced else max(0, index - 1)
+                branch_return += gamma ** exponent * result.reward
                 step_intent = result.info["lateral_control_intent"]
                 if index == 0:
                     intent = step_intent
-                elif step_intent and (step_intent["request_id"] is not None or step_intent["actor_direction"] != 0):
+                elif fixed and step_intent and (step_intent["request_id"] is not None or step_intent["actor_direction"] != 0):
                     raise RuntimeError("Unexpected lateral action after the intervention")
                 steps.append(dict(**actor_frame(frame), proposal=proposal, action=result.raw_action.tolist(),
                                   intent=step_intent, advanced=result.advanced, reward=result.reward,
+                                  acceleration_mps2=result.info["evaluation_metrics"].get("post_acceleration"),
                                   reward_components=result.info["reward_components"]))
                 terminal = terminal_outcome(result, frame)
                 if terminal:
@@ -294,6 +314,12 @@ def branch_run(case, output, binary, prefix, actor, treatment, checkpoint_enviro
         json.dump(dict(trace=trace, decisions=steps), stream, allow_nan=False, separators=(",", ":"))
     branch = dict(trace=trace, steps=steps, advanced=advanced, terminal=terminal,
                   preceding_terminal=preceding_terminal, intent=intent, **links)
+    if full_episode and not split_reasons:
+        if terminal is None:
+            raise RuntimeError("Full-episode counterfactual ended without terminal evidence")
+        branch.update(discount=gamma, branch_discounted_return=branch_return,
+                      episode_discounted_return=prefix_return + gamma ** len(prefix) * branch_return,
+                      travel_time_s=(len(prefix) + advanced) * DT if terminal["reason"] == "Arrived" else None)
     state_hashes = {part: digest(value) for part, value in prestate.items()} if prestate else {}
     evidence = dict(prestate_hash=digest(prestate) if prestate else None, prestate_section_hashes=state_hashes,
                     prefix_replay_hash=prefix_evidence.hexdigest(), split_reasons=split_reasons,
@@ -344,6 +370,10 @@ def run_pair(case, root, binary):
             or type(case["decision_step"]) is not int or case["decision_step"] < 0
             or type(case["direction"]) is not int or abs(case["direction"]) != 1):
         raise ValueError(f"Invalid counterfactual case: {case}")
+    if case.get("protocol") not in (None, "4441f5") or case.get("longitudinal") not in (None, "actor", "reference"):
+        raise ValueError("Unknown counterfactual protocol or longitudinal controller")
+    if case.get("longitudinal") == "actor" and not case.get("checkpoint"):
+        raise ValueError("Actor continuation requires a checkpoint")
     prefix = read_prefix(Path(case["prefix"]), case["decision_step"])
     checkpoint_environment = None
     if case.get("checkpoint"):
@@ -354,6 +384,7 @@ def run_pair(case, root, binary):
                       checkpoint_sha256=file_sha256(checkpoint), variant=actor.variant)
         if case.get("checkpoint_environment") or state.get("action_semantics", {}).get("lateral_mapping"):
             checkpoint_environment = {key: state[key] for key in ("reward_version", "reward_parameters", "action_version") if key in state}
+            checkpoint_environment["gamma"] = state["sac"]["gamma"]
             policy["checkpoint_environment"] = checkpoint_environment
     else:
         if case.get("checkpoint_environment"):
@@ -379,9 +410,13 @@ def run_pair(case, root, binary):
             repeats[name] = dict(match=all(evidence[key] == duplicate[key] for key in (*hashes, "branch_hash")),
                                  evidence=duplicate)
     eligible = not lc_evidence["split_reasons"] and not keep_evidence["split_reasons"]
+    conditional = (actor is not None and actor.variant == "C-full" and case.get("longitudinal") != "reference")
+    if case.get("longitudinal") == "reference":
+        policy = {**REFERENCE, "environment_checkpoint": policy.get("checkpoint")}
     treatment_match = bool(lc["steps"] and keep["steps"] and lc["intent"] and keep["intent"]
-                           and lc["steps"][0]["proposal"] == keep["steps"][0]["proposal"]
-                           and lc["steps"][0]["action"][0] == keep["steps"][0]["action"][0]
+                           and (conditional or lc["steps"][0]["action"][0] == keep["steps"][0]["action"][0])
+                           and lc["steps"][0]["action"][1] == 5. * case["direction"]
+                           and keep["steps"][0]["action"][1] == 0.
                            and lc["intent"]["actor_direction"] == case["direction"]
                            and keep["intent"]["actor_direction"] == 0)
     valid = prestate_match and eligible and treatment_match and all(row["match"] for row in repeats.values())
@@ -405,7 +440,8 @@ def run_pair(case, root, binary):
     def outcome(branch):
         return {key: branch.get(key) for key in ("terminal", "preceding_terminal", "intent", "advanced",
                                                   "request_id", "event_id", "maneuver_id", "observed_events",
-                                                  "maneuver_status")}
+                                                  "maneuver_status", "branch_discounted_return", "episode_discounted_return",
+                                                  "discount", "travel_time_s")}
     result = dict(schema="j2_counterfactual_v1", pair_id=pair_id, case=case,
                   traffic_seed=lc_evidence["traffic_seed"], decision_time=decision_time,
                   decision_step=case["decision_step"], candidate_direction=case["direction"],

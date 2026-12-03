@@ -12,12 +12,13 @@ from uuid import uuid4
 import numpy as np
 import torch
 
-from src.agents.j2_policy import ACTION_SCALE, CRITIC_STATE_DIMS, POLICY_WIDTHS
+from src.agents.j2_policy import ACTION_SCALE, CONDITIONAL_VARIANTS, CONDITION_DIM, CRITIC_STATE_DIMS, POLICY_WIDTHS
 from src.envs.j2_common import EGO_ROUTE, VERSION
 from src.envs.j2_learning import REWARD_VERSION, TERMINATION_VERSION
 from src.envs.j2_observation import observation_schema
 from src.experiment_tracking import atomic_write, runtime_versions, sha256
-from src.j2_critic_compat import CRITIC_MODE_ENTRY_HASHES
+from src.j2_c_rewards import PARAMETERS as C_REWARDS
+from src.j2_critic_compat import PRE_REWARD_PAIR_HASHES, REWARD_PAIR_ENTRY_HASHES, CONDITIONAL_ENTRY_HASHES, CRITIC_MODE_ENTRY_HASHES, PRE_CONDITIONAL_LEGAL_HASH
 from src.j2_first_legal import ACTION_VERSION as LEGAL_ACTION_VERSION, PRE_LEGAL_HASHES, REVIEWED_ENTRY_HASHES
 from src.j2_historical_reward import HISTORICAL_ENTRY_HASHES, HISTORICAL_REWARD_VERSION
 from src.j2_implicit_reward import IMPLICIT_REWARD_VERSION
@@ -49,8 +50,11 @@ PRE_CRITIC_MODE_HASHES = {
 
 def network_layout(variant, critic_mode="live"):
     width = POLICY_WIDTHS[variant]
+    heads = [[256, width, width, 2]] if variant == "A" else [[256, width, width, 1] for _ in range(2)]
+    if variant in CONDITIONAL_VARIANTS:
+        heads[0][0] += CONDITION_DIM  # longitudinal, then lateral
     return {"encoder": {"traffic": [93, 64, 64], "gru": [20, 2, 64], "fusion": [134, 128, 256]},
-            "policy_heads": [[256, width, width, 2]] if variant == "A" else [[256, width, width, 1]] * 2,
+            "policy_heads": heads,
             "twin_q": [CRITIC_STATE_DIMS[critic_mode] + 2, 256, 256, 1]}
 
 
@@ -94,6 +98,10 @@ def training_contract(trainer, env, seed, checkpoint_every, device, *, replay_fi
                      HISTORICAL_REWARD_VERSION: "j2_historical_reward.py",
                      IMPLICIT_REWARD_VERSION: "j2_implicit_reward.py",
                      NONLINEAR_REWARD_VERSION: "j2_nonlinear_reward.py"}.get(reward_version)
+    if reward_version in C_REWARDS:
+        reward_source = "j2_c_rewards.py"
+        for name in ("j2_historical_reward.py", "j2_implicit_reward.py", "j2_nonlinear_reward.py"):
+            hashes[f"src/{name}"] = sha256(Path(__file__).with_name(name))
     if reward_source:
         hashes[f"src/{reward_source}"] = sha256(Path(__file__).with_name(reward_source))
     if reward_version == IMPLICIT_REWARD_VERSION:
@@ -133,7 +141,7 @@ def read_checkpoint(path):
 def validate_weights(state, expected_variant=None):
     variant = state.get("variant")
     version = state.get("version")
-    if variant not in ("A", "B") or (expected_variant is not None and expected_variant != variant):
+    if variant not in POLICY_WIDTHS or (expected_variant is not None and expected_variant != variant):
         raise ValueError("Incompatible J2 checkpoint variant")
     mode = state.get("critic_mode", "live")
     if mode not in CRITIC_STATE_DIMS:
@@ -175,7 +183,20 @@ def validate_resume(state, contract):
     version = contract["reward_version"]
     if "source_hashes" in missing and state.get("reward_version") == version:
         hashes = contract["source_hashes"]
-        if (contract.get("critic_mode", "live") == "live"
+        if (version not in C_REWARDS and all(hashes.get(k) == v for k, v in REWARD_PAIR_ENTRY_HASHES.items()
+                                             if k not in ("src/j2_implicit_reward.py", "src/j2_first_legal.py") or k in hashes)):
+            hashes = {**hashes, **{k: PRE_REWARD_PAIR_HASHES[k] for k in REWARD_PAIR_ENTRY_HASHES if k in hashes}}
+            if state["contract"].get("source_hashes") == hashes:
+                missing.remove("source_hashes")
+        if ("source_hashes" in missing and contract["variant"] in ("A", "B")
+                and all(hashes.get(k) == v for k, v in CONDITIONAL_ENTRY_HASHES.items()
+                        if k != "src/j2_first_legal.py" or k in hashes)):
+            hashes = {**hashes, **CRITIC_MODE_ENTRY_HASHES}
+            if "src/j2_first_legal.py" in hashes:
+                hashes["src/j2_first_legal.py"] = PRE_CONDITIONAL_LEGAL_HASH
+            if state["contract"].get("source_hashes") == hashes:
+                missing.remove("source_hashes")
+        if ("source_hashes" in missing and contract.get("critic_mode", "live") == "live"
                 and all(hashes.get(key) == value for key, value in CRITIC_MODE_ENTRY_HASHES.items())):
             hashes = {**hashes, **PRE_CRITIC_MODE_HASHES}
             if state["contract"].get("source_hashes") == hashes:
@@ -263,11 +284,11 @@ def evaluation_payload(trainer, progress, runtime, seed):
             "runtime": runtime, "train_seed": seed, "progress": dict(progress), "actor": trainer.actor.state_dict()}
 
 
-def _training_payload(trainer, replay, progress, contract, runtime, warmup, device):
+def training_state(trainer, progress, contract, runtime, warmup, device):
     return {**evaluation_payload(trainer, progress, runtime, contract["train_seed"]),
             "contract": contract, "critic": trainer.critic.state_dict(),
             "target_critic": trainer.target_critic.state_dict(), "alpha": float(trainer.log_alpha.detach().exp()),
-            "log_alpha": trainer.log_alpha.detach(), "replay": replay.state_dict(), "rng": capture_rng(warmup, device),
+            "log_alpha": trainer.log_alpha.detach(), "rng": capture_rng(warmup, device),
             "optimizers": {name: getattr(trainer, f"{name}_optimizer").state_dict()
                            for name in ("actor", "critic", "alpha")}}
 
@@ -276,7 +297,7 @@ def resume_payload(trainer, replay, progress, contract, runtime, warmup, device,
     if (collector.pending is not None or collector.env.observation_snapshot() is not None
             or not collector.env.terminations["ego"] or collector.env.terminal_reasons["ego"] is None):
         raise RuntimeError("Full checkpoint requires a settled episode boundary")
-    return {**_training_payload(trainer, replay, progress, contract, runtime, warmup, device),
+    return {**training_state(trainer, progress, contract, runtime, warmup, device), "replay": replay.state_dict(),
             "kind": "resume", "episode_boundary": True,
             "next_traffic": episode_traffic(contract, progress["episodes"])}
 
@@ -291,7 +312,7 @@ def final_snapshot_payload(trainer, replay, progress, contract, runtime, warmup,
     slot = (replay.position - 1) % replay.capacity
     if replay.data["terminated"][slot] or not replay.data["truncated"][slot]:
         raise RuntimeError("Expected a truncated final transition at a mid-episode cutoff")
-    return {**_training_payload(trainer, replay, progress, contract, runtime, warmup, device),
+    return {**training_state(trainer, progress, contract, runtime, warmup, device), "replay": replay.state_dict(),
             "kind": "final_snapshot", "episode_boundary": False,
             "cutoff": {"episode_index": progress["episodes"], "next_active_step": frame.active_step,
                        "simulation_time_s": frame.simulation_time},

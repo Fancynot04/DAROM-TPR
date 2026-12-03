@@ -11,7 +11,7 @@ from src.j2_implicit_reward import (
     IMPLICIT_CONFIG, NONLINEAR_PROTOCOL, ImplicitRewards, SplitDistance, route_weight,
 )
 from src.j2_checkpoint import PRE_CRITIC_MODE_HASHES
-from src.j2_critic_compat import CRITIC_MODE_ENTRY_HASHES
+from src.j2_critic_compat import CONDITIONAL_ENTRY_HASHES, REWARD_PAIR_ENTRY_HASHES
 from src.j2_first_legal import PRE_LEGAL_HASHES
 from src.j2_checkpoint import source_hashes
 
@@ -141,8 +141,10 @@ def test_terminal_values_and_reviewed_entry_points(sample):
     for event, expected in {"Arrived": 50, "Collision": -500, "Stalled": -400,
                             "Timeout": -400, "Missed Exit": -400, "Emergency Braking": -400}.items():
         assert tracker.terminal(event) == expected
+    from pathlib import Path
+    from src.experiment_tracking import sha256
     hashes = source_hashes()
-    assert all(hashes[key] == value for key, value in CRITIC_MODE_ENTRY_HASHES.items())
+    assert all(hashes.get(key, sha256(Path(key))) == value for key, value in {**CONDITIONAL_ENTRY_HASHES, **REWARD_PAIR_ENTRY_HASHES}.items())
 
 
 def test_outstanding_request_keeps_physical_lane_cost(sample, monkeypatch):

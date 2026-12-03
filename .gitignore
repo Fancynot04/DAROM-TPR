@@ -17,6 +17,7 @@
 !/docs/
 /docs/*
 !/docs/sumo_environment_specification.md
+!/docs/j2_conditional_policy.md
 
 # Only the two distributed pretrained models are allowed under models/.
 /models/*
