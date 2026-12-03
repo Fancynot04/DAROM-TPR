@@ -432,13 +432,12 @@ def profile(config, route_hash, binary, folder, settings, search_seed, backend):
     rng = Random(search_seed)
     history = []
     seen = {}
-    attempted_lateral = False
     terminal = None
     started = perf_counter()
     try:
         live.reset()
         env = live.env
-        while terminal is None and len(history) < 1500 and len(seen) < 3:
+        while terminal is None and len(history) < 1500 and "exit" not in seen:
             row = sample(env)
             ego = row["ego"]
             state = env.control_state(EGO)
@@ -455,13 +454,14 @@ def profile(config, route_hash, binary, folder, settings, search_seed, backend):
                 seen[name] = dict(step=len(history), selected=action, ego=ego, lanes=row["lanes"],
                                   control=asdict(state), **measurement)
                 write_json(folder / f"{name}.json", dict(measurement=seen[name], prefix=history))
+                if name == "exit":
+                    break
             lateral = 0.
-            if (not attempted_lateral and ego["road"] in ("E75", "E76") and ego["lane"] == 0
-                    and ego["lane_remaining_m"] > 65. and (0., 5.) in legal_actions(env)):
-                left = row["lanes"]["left"]
-                close = any((item["net_gap_m"] or 0.) < 12. for side in ("front", "rear") for item in left[side] or ())
-                if not close:
-                    lateral, attempted_lateral = 5., True
+            if ("moving" not in seen and ego["road"] == "E76" and ego["lane"] == 0
+                    and 300. < ego["lane_remaining_m"] < 630.
+                    and state.physical_phase == "idle" and state.request_phase in ("none", "expired")
+                    and (0., 5.) in legal_actions(env)):
+                lateral = 5.
             _, terminal = advance_macro(live, (reference_acceleration(env), lateral), history=history)
     finally:
         try:
