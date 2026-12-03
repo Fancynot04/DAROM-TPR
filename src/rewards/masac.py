@@ -158,6 +158,11 @@ def adjacent_lane_risk(vehicle, ego_id, direction, speed, *, require_valid=False
     return max(front, rear)
 
 
+def e75_merge_in_progress(before_lane, after_lane, pending):
+    """Keep a direct 0-to-1 crossing eligible until clearance or departure."""
+    return after_lane == "E75_1" and (before_lane == "E75_0" or (pending and before_lane == "E75_1"))
+
+
 class MASACRewards:
     def __init__(self, config, protocol=MASACRewardProtocol()):
         self.config = config
@@ -170,6 +175,7 @@ class MASACRewards:
 
     def reset(self, ego_ids):
         self.merged = set()
+        self.pending_merges = set()
         self.guidance_paid = set()
         self.pending_changes = {}
         self.execution_risks = {}
@@ -303,7 +309,8 @@ class MASACRewards:
                 risk = self.lane_change_risk(conn, ego_id, change, lane, speed)
 
         acceleration = vehicle.getAcceleration(ego_id) if self.config.comfort else None
-        self.samples[ego_id] = values, acceleration, risk, reward_request
+        before_lane = vehicle.getLaneID(ego_id) if self.config.merge else None
+        self.samples[ego_id] = values, acceleration, risk, reward_request, before_lane
 
     @staticmethod
     def lane_change_risk(conn, ego_id, change, lane, speed, *, require_valid=False):
@@ -467,7 +474,7 @@ class MASACRewards:
 
     def after_step(self, conn, ego_id, on_road, needs_merge, terminal_event=None, *,
                    execution=None, execution_events=()):
-        values, acceleration, risk, request = self.samples.pop(ego_id)
+        values, acceleration, risk, request, before_lane = self.samples.pop(ego_id)
         if execution is None:
             values["lane_change"] = self._settle_lane_change(conn, ego_id, on_road, risk, terminal_event)
         else:
@@ -475,6 +482,7 @@ class MASACRewards:
                 conn, ego_id, execution, execution_events, request, risk, on_road,
             )
         if not on_road:
+            self.pending_merges.discard(ego_id)
             return values
 
         vehicle = conn.vehicle
@@ -483,18 +491,18 @@ class MASACRewards:
             values["comfort"] = -self.protocol.comfort_weight * min(COMFORT_DELTA_CAP_MPS2, delta)
 
         if self.config.merge and needs_merge and ego_id not in self.merged:
-            current_road = vehicle.getRoadID(ego_id)
-            # E75_0 is the auxiliary lane. Entering E76 also completes the
-            # merge via its downstream connection from E75_0.
-            merged = current_road == "E76"
-            if current_road == "E75" and vehicle.getLaneIndex(ego_id) > 0:
-                lane_id = vehicle.getLaneID(ego_id)
+            lane_id = vehicle.getLaneID(ego_id)
+            if e75_merge_in_progress(before_lane, lane_id, ego_id in self.pending_merges):
                 clearance = (conn.lane.getWidth(lane_id) - vehicle.getWidth(ego_id)) / 2
-                merged = abs(vehicle.getLateralLanePosition(ego_id)) <= clearance + 1e-3
-            if merged:
-                self.merged.add(ego_id)
-                if not self.protocol.merge_on_success:
-                    values["merge"] = self.protocol.merge_reward
+                if abs(vehicle.getLateralLanePosition(ego_id)) <= clearance + 1e-3:
+                    self.pending_merges.discard(ego_id)
+                    self.merged.add(ego_id)
+                    if not self.protocol.merge_on_success:
+                        values["merge"] = self.protocol.merge_reward
+                else:
+                    self.pending_merges.add(ego_id)
+            else:
+                self.pending_merges.discard(ego_id)
         return values
 
     def settle_team(self, reasons):

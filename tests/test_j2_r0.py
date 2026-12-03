@@ -33,29 +33,30 @@ def test_invalid_time_cost(bad):
         R0Parameters(bad)
 
 
-def test_merge_e75_requires_clearance_and_pays_once_including_natural_e76():
-    road, lat = "E75", 1.1
-    vehicle = SimpleNamespace(getRoadID=lambda _: road, getLaneIndex=lambda _: 1,
-                              getLaneID=lambda _: "E75_1", getWidth=lambda _: 1.9,
+def test_merge_e75_requires_direct_crossing_and_clearance():
+    lane, lat = "E75_0", 1.1
+    vehicle = SimpleNamespace(getLaneID=lambda _: lane, getWidth=lambda _: 1.9,
                               getLateralLanePosition=lambda _: lat)
     conn = SimpleNamespace(vehicle=vehicle, lane=SimpleNamespace(getWidth=lambda _: 3.2))
     executor = SimpleNamespace(reward_change=None, motion_event_id=None)
     tracker = R0Rewards(R0Parameters(.5))
 
-    def step(present=True):
+    def step(destination, present=True):
+        nonlocal lane
         tracker.before_step(conn, "ego", None, execution=executor)
+        lane = destination
         return tracker.after_step(conn, "ego", present, True, execution=executor)
 
-    assert components(step()) == dict(task=0, time=-.05, total=-.05)
+    assert components(step("E75_1")) == dict(task=0, time=-.05, total=-.05)
     lat = .6
-    paid = components(step())
+    paid = components(step("E75_1"))
     assert paid == dict(task=5, time=-.05, total=4.95)
-    road = "E76"
-    assert components(step()) == dict(task=0, time=-.05, total=-.05)
+    assert components(step("E76_0")) == dict(task=0, time=-.05, total=-.05)
     assert tracker.settle_merge("ego", "Arrived") == 0
     tracker.reset(("ego",))
-    assert components(step(False)) == dict(task=0, time=-.05, total=-.05)
-    assert components(step()) == dict(task=5, time=-.05, total=4.95)
+    assert components(step("E75_0", False)) == dict(task=0, time=-.05, total=-.05)
+    assert components(step(":J104_0_0"))["task"] == 0
+    assert components(step("E76_0"))["task"] == 0
     assert tracker.settle_team({"ego": "Arrived"}) == 0
 
 

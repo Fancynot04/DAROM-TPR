@@ -6,6 +6,7 @@ from pathlib import Path
 
 from src.envs.j2_common import EGO_ROUTE
 from src.envs.route_lane_plan import RouteLaneNetwork
+from src.rewards.masac import e75_merge_in_progress
 from src.j2_bc_expert import TERMINALS
 from src.j2_bc_observed_changes import observed_changes
 from src.j2_implicit_reward import SplitDistance, route_weight
@@ -14,6 +15,7 @@ from src.j2_implicit_reward import SplitDistance, route_weight
 def native_return(frames, reason, geometry, gamma=.999, *, pre_action_terminal=False):
     total = uncertainty = 0.
     merged = False
+    pending_merge = False
     for step, (frame, successor) in enumerate(zip(frames, frames[1:])):
         ego = frame["ego"]
         speed = ego["speed_mps"]
@@ -31,8 +33,8 @@ def native_return(frames, reason, geometry, gamma=.999, *, pre_action_terminal=F
         elif not exact_ttc and not front and speed > 0:
             unseen = max(0., 1. - 100. / (3 * speed))
         post = successor["ego"]
-        merge = not merged and post is not None and (post["road"] == "E76" or
-                post["road"] == "E75" and post["lane"] > 0 and post["merge_lateral_clearance"])
+        pending_merge = post is not None and e75_merge_in_progress(ego["lane_id"], post["lane_id"], pending_merge)
+        merge = not merged and pending_merge and post["merge_lateral_clearance"]
         merged |= merge
         reward = (.03 * min(1., speed/30.)**2 - .015 * route_weight(remaining) * ego["min_lane_changes_required"]
                   - .05 * risk + float(merge))

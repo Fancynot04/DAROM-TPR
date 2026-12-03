@@ -67,5 +67,8 @@ def test_candidate_preserves_historical_safety_and_is_opt_in(tmp_path):
     with pytest.raises(ValueError, match="Incompatible nonlinear"):
         _resolve_reward(SimpleNamespace(), {**checkpoint, "reward_parameters": {}})
     hashes = source_hashes()
-    for key in ("src/envs/route_preparation.py", "src/rewards/masac.py"):
-        assert hashes[key] == NONLINEAR_COMPATIBLE_HASHES[key]
+    assert hashes["src/envs/route_preparation.py"] == NONLINEAR_COMPATIBLE_HASHES["src/envs/route_preparation.py"]
+    # The old merge detector also paid for natural merges. Exact resume must reject it.
+    from src.j2_checkpoint import _legacy_source_match
+    previous = {**hashes, "src/rewards/masac.py": NONLINEAR_COMPATIBLE_HASHES["src/rewards/masac.py"]}
+    assert not _legacy_source_match(hashes, previous, {"reward_version": NONLINEAR_REWARD_VERSION})

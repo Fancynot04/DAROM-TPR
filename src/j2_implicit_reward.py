@@ -130,7 +130,7 @@ class ImplicitRewards(NonlinearRewards):
         request = execution.reward_change
         risk = (self.lane_change_risk(conn, ego_id, request, vehicle.getLaneIndex(ego_id), speed)
                 if request is not None else 0.)
-        self.samples[ego_id] = values, None, risk, request
+        self.samples[ego_id] = values, None, risk, request, location["lane"]
 
     def _score_execution(self, conn, ego_id, execution, events, before, risk, on_road):
         # Retain the source/target safety measurements of the old executor

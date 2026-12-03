@@ -171,13 +171,20 @@ def test_repeated_physical_merges_pay_once(sample):
     conn.lane.getWidth.return_value = 3.2
     execution = SimpleNamespace(reward_change=None, motion_event_id=None)
     rewards = []
-    for lane in (0, 1, 0, 1, 2):
+    for source, lane, offset in (
+        (1, 1, 0.), (2, 1, 0.), (0, 2, 0.),
+        (0, 1, 1.), (1, 0, 0.),  # crossed, then returned before clearing
+        (0, 1, 1.), (1, 1, 0.), (1, 0, 0.), (0, 1, 0.),
+    ):
+        vehicle.getLaneID.return_value = f"E75_{source}"
+        vehicle.getLaneIndex.return_value = source
+        tracker.before_step(conn, "ego", None, execution=execution)
         vehicle.getLaneID.return_value = f"E75_{lane}"
         vehicle.getLaneIndex.return_value = lane
-        tracker.before_step(conn, "ego", None, execution=execution)
+        vehicle.getLateralLanePosition.return_value = offset
         values = tracker.after_step(conn, "ego", True, True, execution=execution)
         rewards.append(values["merge"])
-    assert rewards == [0, 5, 0, 0, 0]
+    assert rewards == [0, 0, 0, 0, 0, 0, 5, 0, 0]
     assert tracker.settle_merge("ego", "Arrived") == 0
 
 

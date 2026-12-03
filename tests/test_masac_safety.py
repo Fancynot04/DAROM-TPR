@@ -113,13 +113,17 @@ def test_merge_bonus_and_efficiency(event, protocol, immediate_bonus, deferred_b
     config = MASACRewardConfig(following=False, rear_following=False, lane_change=False, comfort=False)
     tracker = MASACRewards(config, protocol)
     vehicle = Mock()
-    vehicle.getRoadID.return_value = "E76"
+    vehicle.getWidth.return_value = 1.8
+    vehicle.getLateralLanePosition.return_value = 0.
     control = SimpleNamespace(target_lane=None)
-    conn = SimpleNamespace(vehicle=vehicle, simulation=Mock())
+    conn = SimpleNamespace(vehicle=vehicle, simulation=Mock(), lane=Mock())
+    conn.lane.getWidth.return_value = 3.2
     for key, speed, needs_merge in (("ramp", 20, True), ("mainline", 30, False),
                                     ("saturation", 25, False), ("slow", 10, True)):
         vehicle.getSpeed.return_value = speed
+        vehicle.getLaneID.return_value = "E75_0"
         tracker.before_step(conn, key, control)
+        vehicle.getLaneID.return_value = "E75_1"
         values = tracker.after_step(conn, key, True, needs_merge)
         assert values["efficiency"] == pytest.approx(protocol.efficiency_weight * min(1, speed / saturation_speed))
         assert values["merge"] == (immediate_bonus if needs_merge else 0)
@@ -157,7 +161,7 @@ def test_sumo_emergency_braking_is_mandatory_and_independent_per_ego(tmp_path, m
 
 
 @pytest.mark.parametrize("old_checkpoint", [False, True])
-def test_sumo_merge_payment_precedes_timeout_for_new_protocol(tmp_path, old_checkpoint):
+def test_sumo_entering_e76_does_not_pay_merge_before_timeout(tmp_path, old_checkpoint):
     route = tmp_path / "timeout.rou.xml"
     route.write_text("""<routes>
         <trip id="ego" depart="0" from="O3" to="D3" departSpeed="20"/>
@@ -170,14 +174,14 @@ def test_sumo_merge_payment_precedes_timeout_for_new_protocol(tmp_path, old_chec
         env.reset()
         env.world.conn.vehicle.moveTo("ego", "E76_0", 30)
         _, _, _, _, infos = env.step({"ego": [0, 0]})
-        assert "ego" in env.reward_tracker.merged
-        assert infos["ego"]["reward_components"]["merge"] == (0 if old_checkpoint else 5)
+        assert "ego" not in env.reward_tracker.merged
+        assert infos["ego"]["reward_components"]["merge"] == 0
         _, _, terminated, _, infos = env.step({"ego": [0, 0]})
         assert terminated == {"ego": True}
         assert infos["ego"]["terminal_reason"] == "Timeout"
         values = infos["ego"]["reward_components"]
         assert (values["task"], values["merge"], values["route_guidance"]) == (-400, 0, 0)
-        assert env.reward_summary()["reward_components"]["ego"]["merge"] == (0 if old_checkpoint else 5)
+        assert env.reward_summary()["reward_components"]["ego"]["merge"] == 0
     finally:
         env.close()
 
