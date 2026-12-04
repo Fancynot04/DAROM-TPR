@@ -29,7 +29,7 @@ from src.j2_first_legal import ACTION_VERSION as LEGAL_ACTION_VERSION, FirstLega
 from src.j2_historical_reward import (
     HISTORICAL_REWARD_PARAMETERS, HISTORICAL_REWARD_VERSION, J2HistoricalRewardEnv,
 )
-from src.j2_c_rewards import ENVIRONMENTS as C_ENVIRONMENTS, PARAMETERS as C_REWARDS
+from src.j2_c_rewards import OPPORTUNITY, ENVIRONMENTS as C_ENVIRONMENTS, PARAMETERS as C_REWARDS
 from src.j2_implicit_reward import IMPLICIT_REWARD_PARAMETERS, IMPLICIT_REWARD_VERSION, J2ImplicitRewardEnv
 from src.j2_nonlinear_reward import (
     NONLINEAR_REWARD_PARAMETERS, NONLINEAR_REWARD_VERSION, J2NonlinearRewardEnv,
@@ -294,9 +294,10 @@ def _resolve_training(args, state):
     if getattr(args, "reward_version", None) in C_REWARDS:
         if args.variant != "C-full" or args.critic_mode != "live":
             raise ValueError("Paired reward experiments require C-full with the live Critic")
-        allowed_gamma = (.999,)
-        if values["gamma"] != .999:
-            raise ValueError("Paired reward experiments require gamma=0.999")
+        required_gamma = .99 if args.reward_version == OPPORTUNITY else .999
+        allowed_gamma = (required_gamma,)
+        if values["gamma"] != required_gamma:
+            raise ValueError(f"This C-full reward requires gamma={required_gamma}")
     if values["gamma"] not in allowed_gamma:
         raise ValueError("J2 legacy requires gamma=0.99; R0 also supports explicit gamma=0.995")
     return J2SACConfig(**values)

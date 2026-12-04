@@ -23,3 +23,15 @@ REWARD_PAIR_ENTRY_HASHES = {
     "src/j2_first_legal.py": "0d18790deeaa03e28f09506206c1f433147f043bc08242e77465da53a8d0f64b",
     "src/j2_implicit_reward.py": "6654510ad10004323c91d0f9fc3488b6cf667be6ff54ccb348447425708a8d45",
 }
+
+OPPORTUNITY_ENTRY_HASHES = {
+    "src/j2_checkpoint.py": "e7aae7826485bf26d34bd3824774cd41f09a30af6ad0cae4a9dbe9c1f821d76b",
+    "src/j2_training.py": "fadf3a016ceab890b741af73fa24b8e3ab644bace9efed3e2ca47107b17549b7",
+    "src/j2_c_rewards.py": "aeb5ac4e2d644a250c8d011bbea490f3c338757a9df212dc9ad7557964c62572",
+}
+
+PRE_OPPORTUNITY_ENTRY_HASHES = {
+    "src/j2_checkpoint.py": "210bc615dba38ef499e892529fe231c9fff5279dcff11ff9dd0c6477c097880f",
+    "src/j2_training.py": "21ef190d89ef66a277316fbd4077064b3b1eb1ee1d275d708d7899354951dbd5",
+    "src/j2_c_rewards.py": "2e655ac26b488d59201a019f3ceaa72569fca99e9ab639a5a1d9aef2f7d38bc6",
+}

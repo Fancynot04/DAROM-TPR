@@ -5,7 +5,7 @@ from unittest.mock import Mock
 import pytest
 
 from src.j2_c_rewards import (
-    IMPLICIT_CONFIG, NEW, NEW_PROTOCOL, ORIGINAL, PARAMETERS, PERSONAL, NewPersonalRewards, OriginalPersonalRewards,
+    EfficiencyWindows, IMPLICIT_CONFIG, NEW, NEW_PROTOCOL, OPPORTUNITY, ORIGINAL, PARAMETERS, PERSONAL, NewPersonalRewards, OriginalPersonalRewards,
 )
 from src.j2_historical_reward import REWARD_PROTOCOL
 from src.j2_training import _resolve_reward
@@ -44,7 +44,7 @@ def test_original_personal_uses_historical_safety_and_no_route_or_team():
     assert tracker._following_risks(15., 20., 10.) == pytest.approx((.5, .5))
 
 
-@pytest.mark.parametrize("version", [NEW, ORIGINAL])
+@pytest.mark.parametrize("version", [NEW, ORIGINAL, OPPORTUNITY])
 def test_checkpoint_reward_identity(version):
     state = {"action_version": "j2_zero_centered_legal_v1", "reward_version": version,
              "reward_parameters": PARAMETERS[version]}
@@ -53,3 +53,15 @@ def test_checkpoint_reward_identity(version):
     assert args.legal_actions and args.reward_version == version
     with pytest.raises(ValueError, match="Incompatible"):
         _resolve_reward(SimpleNamespace(), {**state, "reward_parameters": {}})
+
+
+@pytest.mark.parametrize("length,direction,live,cost", [
+    (2, 0, False, 0.), (6, 0, False, -.2), (4, 1, False, 0.), (3, 0, True, 0.),
+])
+def test_efficiency_window_closes_once(length, direction, live, cost):
+    windows = EfficiencyWindows()
+    key = ("E76", 0, 1, "slow")
+    for i in range(length):
+        assert windows.update({key}, {key[:3]} if live else set(), direction if i == 1 else 0) == 0.
+    assert windows.update(set(), set(), 0) == cost
+    assert windows.update(set(), set(), 0) == 0.
