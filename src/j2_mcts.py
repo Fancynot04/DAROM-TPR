@@ -1,8 +1,8 @@
-"""Pure UCT for J2 using a separately reset SUMO process for each rollout."""
+"""Pure UCT for J2 with an isolated SUMO worker and full history replay."""
 
 import argparse
 from collections import Counter
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 import json
 from math import ceil, log, sqrt
 from pathlib import Path
@@ -38,11 +38,15 @@ HARD_FIRST = frozenset(("Collision", "Emergency Braking", "Missed Exit"))
 TERMINAL_FAILURES = (*sorted(HARD_FIRST), "Stalled", "Timeout")
 DEV_SEEDS = (44001, 44003, 44004, 44005, 44006)
 FORMAL_SEEDS = tuple(range(22001, 22051))
+PROFILE_ROOTS = ("following", "moving", "exit")
+SEARCH_TIMES = ("startup", "reload", "replay", "rollout", "tree", "validation")
+SEARCH_COUNTS = ("startup_calls", "reload_calls", "replay_calls", "replay_steps",
+                 "future_calls", "predicted_steps")
 
 
 @dataclass(frozen=True)
 class SearchConfig:
-    iterations: int = 100
+    iterations: int = 30
     horizon_macros: int = 12
     exploration: float = sqrt(2)
     reference_speed_mps: float = 27.
@@ -123,7 +127,7 @@ def legal_actions(env):
     return tuple(action for action in ACTION_ORDER if action[1] in directions)
 
 
-def advance_macro(collector, action, *, history=None, write_step=None):
+def advance_macro(collector, action, *, history=None, write_step=None, timing=None):
     """Execute the same five microsteps in the search and in the driving process."""
     env = collector.env
     executed = 0
@@ -131,6 +135,7 @@ def advance_macro(collector, action, *, history=None, write_step=None):
     if not env.control_state(EGO).lateral_decision_due:
         raise RuntimeError("A macro action must begin on a J2 lateral decision frame")
     for index in range(MACRO_STEPS):
+        started = perf_counter() if timing is not None else None
         frame = env.decision_frame()
         raw = (action[0], action[1] if index == 0 else 0.)
         route_node = env._route_lane_position(EGO) if write_step else None
@@ -140,7 +145,10 @@ def advance_macro(collector, action, *, history=None, write_step=None):
             executed += 1
             if history is not None:
                 history.append(raw)
+        if timing is not None:
+            timing["execution_seconds"] += perf_counter() - started
         if write_step is not None:
+            started = perf_counter()
             info = result.info
             conn = env.world.conn
             after = sample(env, collisions=conn.simulation.getCollidingVehiclesIDList(),
@@ -158,6 +166,8 @@ def advance_macro(collector, action, *, history=None, write_step=None):
                             intent=info["lateral_control_intent"], events=info["lateral_control_events"],
                             route_node_before=route_node, trajectory=after,
                             termination=terminal, missed_exit_basis=miss_basis))
+            if timing is not None:
+                timing["step_log_seconds"] += perf_counter() - started
         if terminal is not None:
             break
     return executed, terminal
@@ -240,47 +250,67 @@ def summary_rows(root, legal):
     for action in legal:
         child = root.children.get(action, Node())
         rows.append(dict(action=action, visits=child.visits, q=child.mean, outcomes=dict(child.outcomes),
+                         rejected=bool(HARD_FIRST.intersection(child.first_macro_failures)),
                          first_macro_failures=dict(child.first_macro_failures), first_failure=child.first_failure,
                          later_failures=dict(child.later_failures),
                          score_example=child.last_breakdown))
     return rows
 
 
-def search(live, worker, history, config, rng):
+def search(live, worker, history, config, rng, *, deadline=None):
     """A new tree per real decision. Only the caller applies the selected action."""
     started = perf_counter()
     root = Node()
     root_legal = legal_actions(live)
-    if live.has_pre_action_missed_exit():
-        return FALLBACK, dict(fallback="terminal_before_decision", iterations=0, replay_steps=0,
-                              predicted_steps=0, depth=0, replay_seconds=0., rollout_seconds=0.,
-                              tree_seconds=0., seconds=perf_counter() - started, actions=[])
-    expected = root_state(live)
+    preterminal = live.has_pre_action_missed_exit()
+    expected = None if preterminal else root_state(live)
     if live.active_steps[EGO] != len(history):
         raise RuntimeError("The real action history is incomplete")
     times = Counter()
     counts = Counter()
+    samples = []
+    expired = False
     error = None
+    times["validation"] = perf_counter() - started
     try:
-        for _ in range(config.iterations):
+        for _ in range(0 if preterminal else config.iterations):
+            if deadline is not None and perf_counter() >= deadline:
+                expired = True
+                break
             # A pending training transition belongs only to its discarded rollout.
             worker = J2Collector(worker.env)
-            start = perf_counter()
-            _, preceding = replay_prefix(worker, history, fingerprint=False)
-            times["replay"] += perf_counter() - start
-            counts["replay_steps"] += len(history)
             env = worker.env
+            world = env.j2_world
+            reset_kind = "reload" if world.reload_on_reset and world.conn is not None else "startup"
+            counts[f"{reset_kind}_calls"] += 1
+            start = perf_counter()
+            try:
+                worker.reset()
+            finally:
+                times[reset_kind] += perf_counter() - start
+            start = perf_counter()
+            counts["replay_calls"] += 1
+            try:
+                _, preceding = replay_prefix(worker, history, fingerprint=False, reset=False)
+            finally:
+                times["replay"] += perf_counter() - start
+                counts["replay_steps"] += env.active_steps[EGO]
+            start = perf_counter()
             if preceding or env.world.conn is live.world.conn or root_state(env) != expected:
                 raise RuntimeError("Independent replay did not restore the real decision state")
             evaluator = RouteCost(env)
+            times["validation"] += perf_counter() - start
             node = root
             tree_path = []
             terminal = None
             first_terminal = None
             all_steps = 0
+            counts["future_calls"] += 1
             for depth in range(config.horizon_macros):
-                start = perf_counter()
+                advance_started = perf_counter()
                 legal = legal_actions(env)
+                times["rollout"] += perf_counter() - advance_started
+                start = perf_counter()
                 action, expanded = select_action(node, legal, config)
                 child = node.children.get(action, Node()) if expanded else node.children[action]
                 tree_path.append((node, action, child))
@@ -290,11 +320,14 @@ def search(live, worker, history, config, rng):
                 if depth == 0:
                     first_terminal = terminal
                 all_steps += steps
+                counts["predicted_steps"] += steps
                 times["rollout"] += perf_counter() - start
                 node = child
                 if terminal or expanded:
                     break
             counts["depth"] = max(counts["depth"], len(tree_path))
+            tree_steps = all_steps
+            random_macros = 0
             start = perf_counter()
             for _ in range(len(tree_path), config.horizon_macros):
                 if terminal:
@@ -302,9 +335,10 @@ def search(live, worker, history, config, rng):
                 action = rng.choice(legal_actions(env))
                 steps, terminal = advance_macro(worker, action)
                 all_steps += steps
-            times["rollout"] += perf_counter() - start
+                counts["predicted_steps"] += steps
+                random_macros += 1
             value, breakdown = evaluator.evaluate(env, all_steps * DT, terminal, config)
-            counts["predicted_steps"] += all_steps
+            times["rollout"] += perf_counter() - start
             outcome = terminal["reason"] if terminal else "Horizon"
             start = perf_counter()
             root.update(value, outcome)
@@ -312,6 +346,10 @@ def search(live, worker, history, config, rng):
                 parent.children[action] = child
                 child.update(value, outcome)
             first = tree_path[0][2]
+            samples.append(dict(root_action=tree_path[0][1], tree_depth=len(tree_path), tree_steps=tree_steps,
+                                random_macros=random_macros, random_steps=all_steps - tree_steps,
+                                predicted_steps=all_steps, outcome=outcome, value=value,
+                                first_macro_terminal=first_terminal, terminal=terminal))
             first.last_breakdown = dict(value=value, **breakdown)
             if first_terminal and first_terminal["reason"] in TERMINAL_FAILURES:
                 first.first_macro_failures[first_terminal["reason"]] += 1
@@ -322,13 +360,27 @@ def search(live, worker, history, config, rng):
     except (TraCIException, FatalTraCIError, OSError, RuntimeError) as exc:
         error = f"{type(exc).__name__}: {exc}"
         worker.env.close()
-    if root_state(live) != expected:
+    start = perf_counter()
+    if expected is not None and root_state(live) != expected:
         raise RuntimeError("The driving state changed during isolated search")
-    action, fallback = (FALLBACK, "prediction_error") if error else select_root(root)
-    return action, dict(iterations=root.visits, fallback=fallback, error=error, depth=counts["depth"],
-                        replay_steps=counts["replay_steps"], predicted_steps=counts["predicted_steps"],
-                        replay_seconds=times["replay"], rollout_seconds=times["rollout"], tree_seconds=times["tree"],
-                        seconds=perf_counter() - started, actions=summary_rows(root, root_legal))
+    times["validation"] += perf_counter() - start
+    start = perf_counter()
+    expired |= deadline is not None and perf_counter() >= deadline
+    if expired:
+        action, fallback = None, None
+    elif preterminal:
+        action, fallback = FALLBACK, "terminal_before_decision"
+    else:
+        action, fallback = (FALLBACK, "prediction_error") if error else select_root(root)
+    actions = summary_rows(root, root_legal)
+    unvisited = [a for a in root_legal if a not in root.children]
+    times["tree"] += perf_counter() - start
+    return action, dict(iterations=root.visits, requested_iterations=config.iterations, fallback=fallback, error=error,
+                        computation_limit=expired, depth=counts["depth"], legal_count=len(root_legal),
+                        unvisited=unvisited, first_expansion_order=list(root.children), simulations=samples,
+                        **{key: counts[key] for key in SEARCH_COUNTS},
+                        **{f"{key}_seconds": times[key] for key in SEARCH_TIMES},
+                        seconds=perf_counter() - started, actions=actions)
 
 
 def make_worker(config, route_hash, binary, folder, *, reload=False):
@@ -338,12 +390,15 @@ def make_worker(config, route_hash, binary, folder, *, reload=False):
 
 
 def jsonl(stream, row):
+    started = perf_counter()
     stream.write(json.dumps(row, allow_nan=False, separators=(",", ":")) + "\n")
     stream.flush()
+    return perf_counter() - started
 
 
-def run_episode(config, route_hash, binary, folder, settings, search_seed, cutoff, backend):
+def run_episode(config, route_hash, binary, folder, settings, search_seed, cutoff, backend, wall_limit=None):
     start = perf_counter()
+    deadline = None if wall_limit is None else start + wall_limit
     live = make_worker(config, route_hash, binary, folder / "live")
     env = live.env
     worker = make_worker(config, route_hash, binary, folder / "search", reload=backend == "reload")
@@ -352,6 +407,7 @@ def run_episode(config, route_hash, binary, folder, settings, search_seed, cutof
     decisions = []
     term = None
     error = None
+    computation_cutoff = False
     rng = Random(search_seed)
     try:
         start_reset = perf_counter()
@@ -366,17 +422,28 @@ def run_episode(config, route_hash, binary, folder, settings, search_seed, cutof
                        background_lane_change_model="SL2015 (0.8 m sublanes; archived vTypes use default)")
         namespace = env.controllers[EGO].execution._episode_id
         initial = sample(env)
-        with (folder / "steps.jsonl").open("x") as steps, (folder / "decisions.jsonl").open("x") as log_stream:
+        with ((folder / "steps.jsonl").open("x") as steps,
+              (folder / "decisions.jsonl").open("x") as log_stream,
+              (folder / "log-timing.jsonl").open("x") as log_timing):
             while term is None and (cutoff is None or len(decisions) < cutoff):
-                action, row = search(env, worker, history, settings, rng)
+                if deadline is not None and perf_counter() >= deadline:
+                    computation_cutoff = True
+                    break
+                action, row = search(env, worker, history, settings, rng, deadline=deadline)
                 decision = dict(step=env.active_steps[EGO], time_s=sim.getTime(),
                                 route_node=env._route_lane_position(EGO), selected=action, **row)
-                begin = perf_counter()
-                _, term = advance_macro(live, action, history=history,
-                                        write_step=lambda data: jsonl(steps, normalize_ids(data, namespace)))
-                decision.update(execution_seconds=perf_counter() - begin, terminal=term)
-                jsonl(log_stream, decision)
+                timing = Counter(execution_seconds=0., step_log_seconds=0.)
+                if action is not None:
+                    _, term = advance_macro(live, action, history=history, timing=timing,
+                                            write_step=lambda data: jsonl(steps, normalize_ids(data, namespace)))
+                decision.update(timing, terminal=term, applied=action is not None)
+                log_seconds = jsonl(log_stream, decision)
+                jsonl(log_timing, dict(step=decision["step"], decision_log_seconds=log_seconds))
+                decision["decision_log_seconds"] = log_seconds
                 decisions.append(decision)
+                if action is None:
+                    computation_cutoff = True
+                    break
         record = episode_metrics(folder / "steps.jsonl", initial)
     except (TraCIException, FatalTraCIError, RuntimeError, OSError, ValueError) as exc:
         error = f"{type(exc).__name__}: {exc}"
@@ -391,16 +458,19 @@ def run_episode(config, route_hash, binary, folder, settings, search_seed, cutof
     timings = dict(median_s=median(prediction_times), p95_s=prediction_times[ceil(len(prediction_times) * .95) - 1],
                    max_s=prediction_times[-1]) if prediction_times else {}
     timings.update({key: sum(row[key] for row in decisions) for key in (
-        "replay_seconds", "rollout_seconds", "tree_seconds", "execution_seconds")})
+        *(f"{kind}_seconds" for kind in SEARCH_TIMES), "execution_seconds",
+        "step_log_seconds", "decision_log_seconds")})
     result = dict(condition=CONDITION, runtime=runtime, search_seed=search_seed, search=settings.manifest(),
                   cutoff=cutoff, terminal=term, disposition=("Runtime Error" if error else term["reason"] if term
-                                                            else "Diagnostic Cutoff"), error=error,
+                                                            else "Computation Cutoff" if computation_cutoff
+                                                            else "Diagnostic Cutoff"), error=error, wall_limit_s=wall_limit,
                   wall_seconds=perf_counter() - start, active_steps=len(history), duration_s=len(history) * DT,
                   travel_time_s=len(history) * DT if term and term["reason"] == "Arrived" else None,
                   decisions=len(decisions), restore=backend, decision_times=timings,
                   fallback_counts=dict(Counter(r["fallback"] for r in decisions if r["fallback"])),
-                  replay_steps=sum(r["replay_steps"] for r in decisions),
-                  predicted_steps=sum(r["predicted_steps"] for r in decisions), action_metrics=record)
+                  applied_decisions=sum(r["applied"] for r in decisions),
+                  all_root_actions_visited=sum(not r["unvisited"] for r in decisions),
+                  **{key: sum(r[key] for r in decisions) for key in SEARCH_COUNTS}, action_metrics=record)
     write_json(folder / "summary.json", result)
     return result
 
@@ -425,7 +495,7 @@ def episode_metrics(path, initial):
                 min_current_front_ttc_s=min(ttc, default=None), measurable_current_front_ttc_frames=len(ttc))
 
 
-def profile(config, route_hash, binary, folder, settings, search_seed, backend):
+def profile(config, route_hash, binary, folder, settings, search_seed, backend, iterations_by_root):
     """Measure independent roots reached by a scripted prefix on a development seed."""
     live = make_worker(config, route_hash, binary, folder / "reference")
     worker = make_worker(config, route_hash, binary, folder / "search", reload=backend == "reload")
@@ -450,10 +520,14 @@ def profile(config, route_hash, binary, folder, settings, search_seed, backend):
             if "exit" not in seen and ego["road"] == "E77" and ego["lane_remaining_m"] <= 120.:
                 name = "exit"
             if name:
-                action, measurement = search(env, worker, history, settings, rng)
+                budget = replace(settings, iterations=iterations_by_root[name])
+                action, measurement = search(env, worker, history, budget, rng)
                 seen[name] = dict(step=len(history), selected=action, ego=ego, lanes=row["lanes"],
                                   control=asdict(state), **measurement)
+                log_started = perf_counter()
                 write_json(folder / f"{name}.json", dict(measurement=seen[name], prefix=history))
+                seen[name]["profile_log_seconds"] = perf_counter() - log_started
+                print(name, len(history), measurement["iterations"], round(measurement["seconds"], 3), flush=True)
                 if name == "exit":
                     break
             lateral = 0.
@@ -469,7 +543,7 @@ def profile(config, route_hash, binary, folder, settings, search_seed, backend):
         finally:
             live.env.close()
     result = dict(disposition="Diagnostic Cutoff", restore=backend, cases=seen, terminal=terminal,
-                  unreached=sorted({"following", "moving", "exit"} - seen.keys()), active_steps=len(history),
+                  unreached=sorted(set(PROFILE_ROOTS) - seen.keys()), active_steps=len(history),
                   runtime=live.env.j2_world.runtime, wall_seconds=perf_counter() - started)
     write_json(folder / "summary.json", result)
     return result
@@ -482,7 +556,7 @@ def main():
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument("--seed", type=int, action="append")
     target.add_argument("--formal-all", action="store_true")
-    parser.add_argument("--iterations", type=int, default=100, help="Default 100; lower values for development diagnostics.")
+    parser.add_argument("--iterations", type=int, default=30, help="Rollouts per root (default: 30).")
     parser.add_argument("--max-decisions", type=int, help="Stop after a short diagnostic, for development seeds only.")
     parser.add_argument("--search-seed", type=int, default=42)
     parser.add_argument("--traffic-index", type=Path, help="Archived manifest, default: TRAFFIC/input-index.json.")
@@ -491,6 +565,8 @@ def main():
                         help="Reset replay, either with a fresh search process or a full in-process TraCI reload.")
     parser.add_argument("--profile", action="store_true",
                         help="Measure three reference states on a development seed; no driving outcome evaluation.")
+    parser.add_argument("--profile-iterations", type=int, nargs=3, metavar=("FOLLOWING", "MOVING", "EXIT"))
+    parser.add_argument("--max-wall-seconds", type=float, help="Stop driving when the per-episode wall budget is spent.")
     args = parser.parse_args()
     index_file = args.traffic_index or args.traffic / "input-index.json"
     index = json.loads(index_file.read_text())
@@ -507,6 +583,11 @@ def main():
         parser.error("Use distinct seeds and a positive budget")
     if args.profile and args.max_decisions is not None:
         parser.error("Profiling is separate from the closed-loop diagnostic")
+    if args.max_wall_seconds is not None and (args.profile or not 0 < args.max_wall_seconds < float("inf")):
+        parser.error("The per-episode wall budget must be positive and finite and applies only to driving")
+    if args.profile_iterations is not None and (not args.profile or min(args.profile_iterations) < 1):
+        parser.error("Provide three positive budgets for profiling only")
+    profile_iterations = dict(zip(PROFILE_ROOTS, args.profile_iterations or [args.iterations] * len(PROFILE_ROOTS)))
     inputs = []
     missing = []
     for seed in seeds:
@@ -541,16 +622,18 @@ def main():
                     source_sha256={str(path.relative_to(source_root)): sha256(path)
                                    for path in sorted((source_root / "src").rglob("*.py"))},
                     restore=args.replay_backend, search_seed=args.search_seed, search=settings.manifest(),
+                    max_wall_seconds=args.max_wall_seconds, profile_iterations=profile_iterations if args.profile else None,
                     action_order=ACTION_ORDER, fallback=FALLBACK, macro_steps=MACRO_STEPS, micro_step_s=DT))
     results = []
     for seed, config, route_hash in inputs:
         folder = args.output / str(seed)
         folder.mkdir()
         if args.profile:
-            row = profile(config, route_hash, args.sumo_binary, folder, settings, args.search_seed, args.replay_backend)
+            row = profile(config, route_hash, args.sumo_binary, folder, settings, args.search_seed,
+                          args.replay_backend, profile_iterations)
         else:
             row = run_episode(config, route_hash, args.sumo_binary, folder, settings, args.search_seed,
-                              args.max_decisions, args.replay_backend)
+                              args.max_decisions, args.replay_backend, args.max_wall_seconds)
         results.append(dict(seed=seed, summary=str(folder / "summary.json"), outcome=row["disposition"]))
         print(seed, row["disposition"], row["active_steps"], flush=True)
     write_json(args.output / "status.json", results)

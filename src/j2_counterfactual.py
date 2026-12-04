@@ -203,10 +203,11 @@ def event_links(intent, events, requests, maneuvers):
                                       if row["maneuver_id"] == candidate.get("maneuver_id")), None))
 
 
-def replay_prefix(collector, prefix, *, fingerprint=True):
-    """Replay raw actions from reset and fingerprint the observable transitions."""
+def replay_prefix(collector, prefix, *, fingerprint=True, reset=True):
+    """Replay raw actions starting at the freshly inserted Ego."""
     env = collector.env
-    collector.reset()
+    if reset:
+        collector.reset()
     episode = env.controllers[EGO].execution._episode_id
     evidence_hash = sha256() if fingerprint else None
     for action in prefix:
