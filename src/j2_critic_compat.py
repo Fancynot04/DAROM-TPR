@@ -35,3 +35,9 @@ PRE_OPPORTUNITY_ENTRY_HASHES = {
     "src/j2_training.py": "21ef190d89ef66a277316fbd4077064b3b1eb1ee1d275d708d7899354951dbd5",
     "src/j2_c_rewards.py": "2e655ac26b488d59201a019f3ceaa72569fca99e9ab639a5a1d9aef2f7d38bc6",
 }
+
+PREDICTION_ENTRY_HASHES = {
+    "src/j2_checkpoint.py": "6a7eeeff1cbdf2d33cf379b6eb1dcc7ddda19f63207442fee5ed35e25206b64c",
+    "src/j2_training.py": "75923e45b60c8f1fa50c2257bc2028b031b1ba7aed26530956124413698e19e7",
+    "src/j2_c_rewards.py": "f47984e1943a348504d6804266fe5bd426f75f315261775a8ffc7bcfa90f56f3",
+}

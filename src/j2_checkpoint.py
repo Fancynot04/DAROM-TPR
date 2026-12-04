@@ -17,8 +17,8 @@ from src.envs.j2_common import EGO_ROUTE, VERSION
 from src.envs.j2_learning import REWARD_VERSION, TERMINATION_VERSION
 from src.envs.j2_observation import observation_schema
 from src.experiment_tracking import atomic_write, runtime_versions, sha256
-from src.j2_c_rewards import PARAMETERS as C_REWARDS
-from src.j2_critic_compat import OPPORTUNITY_ENTRY_HASHES, PRE_OPPORTUNITY_ENTRY_HASHES, PRE_REWARD_PAIR_HASHES, REWARD_PAIR_ENTRY_HASHES, CONDITIONAL_ENTRY_HASHES, CRITIC_MODE_ENTRY_HASHES, PRE_CONDITIONAL_LEGAL_HASH
+from src.j2_c_rewards import OPPORTUNITY, PREDICTED_OPPORTUNITY, PARAMETERS as C_REWARDS
+from src.j2_critic_compat import PREDICTION_ENTRY_HASHES, OPPORTUNITY_ENTRY_HASHES, PRE_OPPORTUNITY_ENTRY_HASHES, PRE_REWARD_PAIR_HASHES, REWARD_PAIR_ENTRY_HASHES, CONDITIONAL_ENTRY_HASHES, CRITIC_MODE_ENTRY_HASHES, PRE_CONDITIONAL_LEGAL_HASH
 from src.j2_first_legal import ACTION_VERSION as LEGAL_ACTION_VERSION, PRE_LEGAL_HASHES, REVIEWED_ENTRY_HASHES
 from src.j2_historical_reward import HISTORICAL_ENTRY_HASHES, HISTORICAL_REWARD_VERSION
 from src.j2_implicit_reward import IMPLICIT_REWARD_VERSION
@@ -183,7 +183,12 @@ def validate_resume(state, contract):
     version = contract["reward_version"]
     if "source_hashes" in missing and state.get("reward_version") == version:
         hashes = contract["source_hashes"]
-        if (version != "j2_c_original_safe2_opportunity_v1" and
+        if (version != PREDICTED_OPPORTUNITY and
+                all(hashes[key] == digest for key, digest in PREDICTION_ENTRY_HASHES.items() if key in hashes)):
+            hashes = {**hashes, **{key: digest for key, digest in OPPORTUNITY_ENTRY_HASHES.items() if key in hashes}}
+            if saved_contract.get("source_hashes") == hashes:
+                missing.remove("source_hashes")
+        if ("source_hashes" in missing and version != OPPORTUNITY and
                 all(hashes[key] == digest for key, digest in OPPORTUNITY_ENTRY_HASHES.items() if key in hashes)):
             hashes = {**hashes, **{key: digest for key, digest in PRE_OPPORTUNITY_ENTRY_HASHES.items()
                                    if key in hashes}}

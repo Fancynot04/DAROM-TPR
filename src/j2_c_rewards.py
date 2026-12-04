@@ -2,7 +2,8 @@
 
 from collections import Counter
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import asdict, dataclass, replace
+from math import floor, isfinite
 
 from src.envs.j2_driving_samples import sample
 from src.j2_first_legal import LegalDomain, FirstLegalEnv
@@ -76,7 +77,56 @@ PARAMETERS[OPPORTUNITY] = {
 }
 
 
-def efficiency_windows(frame, geometry):
+PREDICTED_OPPORTUNITY = "j2_c_original_safe2_predicted_opportunity_v2"
+
+
+@dataclass(frozen=True)
+class ObstructionPrediction:
+    horizon_s: float = 6.
+    step_s: float = .5
+    acceleration_mps2: float = 1.5
+    target_speed_mps: float = 30.
+
+    def __post_init__(self):
+        values = asdict(self).values()
+        if not all(isfinite(value) and value > 0 for value in values) or self.step_s > self.horizon_s:
+            raise ValueError("Invalid obstruction forecast parameters")
+
+
+PREDICTION = ObstructionPrediction()
+PREDICTED_SPEED_REFERENCE_MPS = 30.
+PARAMETERS[PREDICTED_OPPORTUNITY] = {
+    **PARAMETERS[OPPORTUNITY], "speed_reference_mps": PREDICTED_SPEED_REFERENCE_MPS,
+    "obstruction_prediction": asdict(PREDICTION),
+}
+
+
+def near_gap_threshold(speed, leader_speed):
+    return 4 + 1.5 * speed + 4 * max(0., speed - leader_speed)
+
+
+def obstruction_time(gap, speed, leader_speed, road_limit, prediction=PREDICTION):
+    """Return the first sampled time satisfying the existing near-gap test."""
+    if gap <= near_gap_threshold(speed, leader_speed):
+        return 0.
+    if not isfinite(road_limit) or road_limit <= 0.:
+        return None
+    target = min(prediction.target_speed_mps, road_limit)
+    acceleration = prediction.acceleration_mps2
+    accelerating_for = max(0., target - speed) / acceleration
+    for tick in range(1, floor(prediction.horizon_s / prediction.step_s + 1e-9) + 1):
+        time = tick * prediction.step_s
+        accelerating = min(time, accelerating_for)
+        predicted_speed = speed + acceleration * accelerating
+        ego_distance = speed * accelerating + .5 * acceleration * accelerating ** 2
+        ego_distance += predicted_speed * (time - accelerating)
+        predicted_gap = gap + leader_speed * time - ego_distance
+        if predicted_gap <= near_gap_threshold(predicted_speed, leader_speed):
+            return time
+    return None
+
+
+def efficiency_windows(frame, geometry, *, obstruction=None):
     """Screen legal adjacent lanes using the archived 7a2930 constant-speed projection."""
     ego = frame["ego"]
     if not ego or not ego["settled"]:
@@ -91,7 +141,9 @@ def efficiency_windows(frame, geometry):
     if not car or gap is None or car["lane_id"] != ego["lane_id"]:
         return set()
     slow = car["speed_mps"]
-    if slow > 25 or gap > 4 + 1.5 * speed + 4 * max(0., speed - slow):
+    if slow > 25:
+        return set()
+    if gap > near_gap_threshold(speed, slow) and (obstruction is None or obstruction(gap, speed, slow) is None):
         return set()
     distance = geometry.remaining(ego["route_index"], ego["lane_id"], ego["lane_position_m"])
     windows = set()
@@ -147,8 +199,8 @@ class EfficiencyWindows:
 
 
 class SafeOpportunityRewards(OriginalPersonalRewards):
-    def __init__(self):
-        super().__init__(replace(PERSONAL, lane_change_weight=1.), REWARD_PROTOCOL)
+    def __init__(self, protocol=REWARD_PROTOCOL):
+        super().__init__(replace(PERSONAL, lane_change_weight=1.), protocol)
         self.components += ("missed_opportunity",)
 
     def before_step(self, conn, ego_id, control, **kwargs):
@@ -161,11 +213,12 @@ class SafeOpportunityRewards(OriginalPersonalRewards):
 
 class SafeOpportunityEnv(COriginalEnv):
     reward_version = OPPORTUNITY
+    protocol = REWARD_PROTOCOL
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.reward_tracker = SafeOpportunityRewards()
-        self.reward_parameters = deepcopy(PARAMETERS[OPPORTUNITY])
+        self.reward_tracker = SafeOpportunityRewards(self.protocol)
+        self.reward_parameters = deepcopy(PARAMETERS[self.reward_version])
 
     def reset(self, seed=None):
         self.windows = EfficiencyWindows()
@@ -178,7 +231,7 @@ class SafeOpportunityEnv(COriginalEnv):
         candidates = set()
         if (state and state.lateral_decision_due and "ego" in self.reward_tracker.merged
                 and state.road in ("E75", "E76", "E77") and state.physical_phase != "unknown"):
-            candidates = efficiency_windows(sample(self), self.geometry)
+            candidates = self.screen_opportunities(sample(self))
         result = super().step(actions)
         _, rewards, terminated, truncated, infos = result
         info = infos["ego"]
@@ -196,10 +249,35 @@ class SafeOpportunityEnv(COriginalEnv):
         rewards["ego"] += penalty
         return result
 
+    def screen_opportunities(self, frame):
+        return efficiency_windows(frame, self.geometry)
+
     def reward_summary(self):
         result = super().reward_summary()
         result["implicit_driving_metrics"] = {"efficiency_windows": dict(self.windows.counts)}
         return result
 
 
-ENVIRONMENTS = {NEW: CNewEnv, ORIGINAL: COriginalEnv, OPPORTUNITY: SafeOpportunityEnv}
+class PredictedOpportunityEnv(SafeOpportunityEnv):
+    reward_version = PREDICTED_OPPORTUNITY
+    protocol = replace(REWARD_PROTOCOL, efficiency_reference_speed_mps=PREDICTED_SPEED_REFERENCE_MPS)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.prediction = ObstructionPrediction(**self.reward_parameters["obstruction_prediction"])
+
+    def screen_opportunities(self, frame):
+        if frame["ego"] is None:
+            return set()
+
+        def predict(gap, speed, leader_speed):
+            limit = self.world.conn.lane.getMaxSpeed(frame["ego"]["lane_id"])
+            return obstruction_time(gap, speed, leader_speed, limit, self.prediction)
+
+        return efficiency_windows(frame, self.geometry, obstruction=predict)
+
+
+ENVIRONMENTS = {
+    NEW: CNewEnv, ORIGINAL: COriginalEnv, OPPORTUNITY: SafeOpportunityEnv,
+    PREDICTED_OPPORTUNITY: PredictedOpportunityEnv,
+}
