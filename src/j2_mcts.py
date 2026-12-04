@@ -386,6 +386,8 @@ def search(live, worker, history, config, rng, *, deadline=None):
 def make_worker(config, route_hash, binary, folder, *, reload=False):
     env = J2ImplicitRewardEnv(config, binary, folder, route_sha256=route_hash)
     env.j2_world.reload_on_reset = reload
+    # Hashed inputs keep the same XML parsing options when TraCI reloads SUMO.
+    env.j2_world.skip_schema_validation = True
     return J2Collector(env)
 
 

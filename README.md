@@ -99,6 +99,8 @@ python -B -m src.j2_branch_validate \
 
 每次真实决策新建根。每次正常迭代执行一次搜索实例的初始化或重载、一次完整前缀重放和一条未来轨迹。日志分别累计这些阶段、状态校验、树操作和实车记录时间。启动及重载时间包含仿真开始至 Ego 插入的预热。根日志保留实际调用次数、首次扩展顺序、未访问动作和每次迭代的树深度、随机推演长度与终止。闭环可通过 `--max-wall-seconds` 设置单回合计算上限。到达限额时停止提交动作，记录 `Computation Cutoff`。
 
+MCTS 的真实实例和搜索实例均显式使用 SUMO 的 `never` XML schema 验证选项，保持首次启动和重载的解析设置一致。启动仍核对冻结路网、探测器、配置和路线的指纹。
+
 ```bash
 python -B -m src.j2_mcts --traffic /path/to/development-archive \
   --traffic-index conf/j2-mcts-development.json --sumo-binary /path/to/sumo-1.18.0 \

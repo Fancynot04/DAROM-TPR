@@ -51,6 +51,7 @@ class J2CommonWorld(SumoWorld):
         self.config_seed = seed
         self.snapshot_diagnostics = False
         self.reload_on_reset = False
+        self.skip_schema_validation = False
 
         hashes = dict(line.split(maxsplit=1)[::-1] for line in (FROZEN / "SHA256SUMS").read_text().splitlines()
                       if line.strip())
@@ -143,6 +144,9 @@ class J2CommonWorld(SumoWorld):
         command = [str(self.binary), "-c", str(self.config), "--net-file", str(self.net_file),
                    "--route-files", str(self.route_file), "--additional-files", str(additional),
                    "--seed", str(self.seed), "--no-step-log", "true"]
+        if self.skip_schema_validation:
+            command.extend(("--xml-validation", "never", "--xml-validation.net", "never",
+                            "--xml-validation.routes", "never"))
         if self.snapshot_diagnostics:
             command.extend(("--save-state.rng", "true", "--save-state.precision", "17",
                             "--error-log", str(folder / "sumo-errors.log")))
