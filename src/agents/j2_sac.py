@@ -8,7 +8,7 @@ import torch
 from torch import nn
 
 from src.agents.j2_policy import (
-    CONDITIONAL_VARIANTS, HYBRID_VARIANT, LATERAL_LABELS, J2Actor, J2TwinQ, categorical_mask, effective_action,
+    CONDITIONAL_VARIANTS, HYBRID_VARIANTS, LATERAL_LABELS, J2Actor, J2TwinQ, categorical_mask, effective_action, variant_layout,
 )
 
 
@@ -60,18 +60,18 @@ def _backward(loss, optimizer, parameters, max_norm):
 
 class J2SAC:
     def __init__(self, variant, config=J2SACConfig(), device="cpu", *, critic_mode="live"):
-        if variant == HYBRID_VARIANT and critic_mode != "live":
+        if variant in HYBRID_VARIANTS and critic_mode != "live":
             raise ValueError("C-Hybrid requires a live Critic")
         self.config = config
         self.variant = variant
         self.actor = J2Actor(variant).to(device)
-        self.critic = J2TwinQ(critic_mode).to(device)
+        self.critic = J2TwinQ(critic_mode, variant_layout(variant)).to(device)
         self.target_critic = deepcopy(self.critic).eval().requires_grad_(False)
         self.log_alpha = nn.Parameter(torch.tensor(log(config.initial_alpha), dtype=torch.float32, device=device))
         self.actor_optimizer = torch.optim.Adam(self.actor.parameters(), lr=config.learning_rate)
         self.critic_optimizer = torch.optim.Adam(self.critic.parameters(), lr=config.learning_rate)
         self.alpha_optimizer = torch.optim.Adam([self.log_alpha], lr=config.learning_rate)
-        if variant == HYBRID_VARIANT:
+        if variant in HYBRID_VARIANTS:
             self.log_lat_alpha = nn.Parameter(self.log_alpha.detach().clone())
             self.lat_alpha_optimizer = torch.optim.Adam([self.log_lat_alpha], lr=config.learning_rate)
 
@@ -92,7 +92,7 @@ class J2SAC:
         if bootstrap.any():
             bounds = batch.get("next_bounds")
             next_actor_obs = batch["next_actor_obs"][bootstrap]
-            if self.variant == HYBRID_VARIANT:
+            if self.variant in HYBRID_VARIANTS:
                 branches = self.actor.hybrid_branches(next_actor_obs, batch["next_lateral_mask"][bootstrap],
                                                       bounds[bootstrap])
                 q1, q2 = self.target_critic(batch["next_critic_obs"][bootstrap][branches.rows], branches.action)
@@ -126,7 +126,7 @@ class J2SAC:
             "q1_mean": float(q1.detach().mean()), "q2_mean": float(q2.detach().mean()), "target_mean": float(target.mean()),
             "critic_grad_norm": float(critic_grad),
         }
-        if self.variant == HYBRID_VARIANT:
+        if self.variant in HYBRID_VARIANTS:
             return {**metrics, **self._update_hybrid_policy(batch)}
 
         self.critic.requires_grad_(False)

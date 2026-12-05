@@ -9,20 +9,26 @@ from torch.nn import functional as F
 
 from src.agents.j2_darom_encoder import J2AsyncDAROMEncoder
 from src.envs.j2_observation import (
-    ACTOR_DIM, CONTROL_START, CRITIC_DIM, HISTORY_END, TRAFFIC_DIM, TRAFFIC_SCALE,
+    ACTOR_DIM, CONTROL_DIM, CONTROL_START, CRITIC_DIM, LEGACY_LAYOUT, native_layout,
 )
 
 
 ACTION_SCALE = 5.0
 CRITIC_STATE_DIMS = {"live": CRITIC_DIM, "actor_only": ACTOR_DIM, "live_actor": CRITIC_DIM + CONTROL_START - 3}
 HYBRID_VARIANT = "C-Hybrid"
+NATIVE_HYBRID_VARIANT = "C-Hybrid-Native"
+HYBRID_VARIANTS = (HYBRID_VARIANT, NATIVE_HYBRID_VARIANT)
 HYBRID_ACTION_VERSION = "j2_categorical_legal_v1"
 # Category indices are ordered left, keep, right. Commands use executor coordinates.
 LATERAL_LABELS = ("left", "keep", "right")
 LATERAL_ACTIONS = (ACTION_SCALE, 0., -ACTION_SCALE)
-CONDITIONAL_VARIANTS = ("C-context", "C-full", HYBRID_VARIANT)
+CONDITIONAL_VARIANTS = ("C-context", "C-full", *HYBRID_VARIANTS)
 CONDITION_DIM = ACTOR_DIM - CONTROL_START + 2
 POLICY_WIDTHS = {"A": 256, "B": 160, **dict.fromkeys(CONDITIONAL_VARIANTS, 160)}
+
+
+def variant_layout(variant):
+    return native_layout() if variant == NATIVE_HYBRID_VARIANT else LEGACY_LAYOUT
 
 
 def map_lateral(proposal, log_prob, active, bounds):
@@ -33,8 +39,8 @@ def map_lateral(proposal, log_prob, active, bounds):
 
 
 def lateral_condition(observation, active, mapped, variant):
-    current = mapped / ACTION_SCALE if variant in ("C-full", HYBRID_VARIANT) else torch.zeros_like(mapped)
-    return torch.cat((observation[:, CONTROL_START:].detach(), active[:, None],
+    current = mapped / ACTION_SCALE if variant in ("C-full", *HYBRID_VARIANTS) else torch.zeros_like(mapped)
+    return torch.cat((observation[:, -CONTROL_DIM:].detach(), active[:, None],
                       torch.where(active, current, 0.)[:, None]), dim=1)
 
 
@@ -116,7 +122,7 @@ class J2Actor(nn.Module):
         if variant not in POLICY_WIDTHS:
             raise ValueError(f"Unknown J2 actor variant: {variant}")
         self.variant = variant
-        self.encoder = J2AsyncDAROMEncoder()
+        self.encoder = J2AsyncDAROMEncoder(variant_layout(variant))
         width = POLICY_WIDTHS[variant]
         if variant == "A":
             self.shared = GaussianHead(width, 2)
@@ -133,7 +139,7 @@ class J2Actor(nn.Module):
                 wider.weight[:, first.in_features:].zero_()
                 wider.bias.copy_(first.bias)
             self.longitudinal.mlp[0] = wider
-        if variant == HYBRID_VARIANT:
+        if variant in HYBRID_VARIANTS:
             # Match C-full's initial encoder, longitudinal head and subsequent Twin-Q RNG.
             with torch.random.fork_rng(devices=[]):
                 self.lateral = CategoricalHead(self.lateral.mlp, width)
@@ -152,7 +158,7 @@ class J2Actor(nn.Module):
 
     def _hybrid_longitudinal(self, obs, features, active, categories, deterministic):
         mapped = features.new_tensor(LATERAL_ACTIONS)[categories]
-        condition = lateral_condition(obs, active, mapped, HYBRID_VARIANT)
+        condition = lateral_condition(obs, active, mapped, self.variant)
         lon, logp = self.longitudinal(torch.cat((features, condition), dim=1), deterministic)
         return torch.stack((lon[:, 0], mapped), dim=1), logp[:, 0]
 
@@ -187,7 +193,7 @@ class J2Actor(nn.Module):
         return PolicySample(action, action, torch.stack((lon_logp, lat_logp), dim=1), logp.exp())
 
     def conditional_sample(self, observation, due, bounds, *, deterministic=False, forced_mapped=None):
-        if self.variant == HYBRID_VARIANT:
+        if self.variant in HYBRID_VARIANTS:
             return self._hybrid_sample(observation, due, bounds, deterministic, forced_mapped)
         active = due & (bounds[:, 1] > bounds[:, 0])
         features = self.encoder(observation)
@@ -239,7 +245,7 @@ class J2Actor(nn.Module):
     def output_grad_norms(self):
         if self.variant == "A":
             return self.shared.output_grad_norm(0), self.shared.output_grad_norm(1)
-        if self.variant == HYBRID_VARIANT:
+        if self.variant in HYBRID_VARIANTS:
             gradients = [p.grad.square().sum() for p in self.lateral.logits.parameters() if p.grad is not None]
             lateral = float(torch.stack(gradients).sum().sqrt()) if gradients else 0.
             return self.longitudinal.output_grad_norm(0), lateral
@@ -247,26 +253,27 @@ class J2Actor(nn.Module):
 
     def parameter_counts(self):
         heads = (self.shared,) if self.variant == "A" else (self.longitudinal, self.lateral)
-        gaussian = heads[:1] if self.variant == HYBRID_VARIANT else heads
+        gaussian = heads[:1] if self.variant in HYBRID_VARIANTS else heads
         return {
             "encoder": sum(p.numel() for p in self.encoder.parameters()),
             "policy_mlp": sum(p.numel() for head in heads for p in head.mlp.parameters()),
             "gaussian_outputs": sum(p.numel() for head in gaussian for layer in (head.mean, head.log_std)
                                     for p in layer.parameters()),
             **({"categorical_outputs": sum(p.numel() for p in self.lateral.logits.parameters())}
-               if self.variant == HYBRID_VARIANT else {}),
+               if self.variant in HYBRID_VARIANTS else {}),
             "actor_total": sum(p.numel() for p in self.parameters()),
         }
 
 
 class J2TwinQ(nn.Module):
-    def __init__(self, mode="live"):
+    def __init__(self, mode="live", layout=LEGACY_LAYOUT):
         super().__init__()
-        if mode not in CRITIC_STATE_DIMS:
+        if mode not in CRITIC_STATE_DIMS or (layout.native and mode != "live"):
             raise ValueError(f"Unknown J2 critic mode: {mode}")
         self.mode = mode
-        self.register_buffer("traffic_scale", torch.tensor(TRAFFIC_SCALE, dtype=torch.float32))
-        width = CRITIC_STATE_DIMS[mode] + 2
+        self.layout = layout
+        self.register_buffer("traffic_scale", torch.tensor(layout.scale, dtype=torch.float32))
+        width = (layout.critic_dim if mode == "live" else CRITIC_STATE_DIMS[mode]) + 2
         self.q1 = self._network(width)
         self.q2 = self._network(width)
 
@@ -276,19 +283,20 @@ class J2TwinQ(nn.Module):
 
     def forward(self, state, action, actor_obs=None):
         parts = []
+        layout = self.layout
         if self.mode != "actor_only":
-            if state.shape != (len(action), CRITIC_DIM):
+            if state.shape != (len(action), layout.critic_dim):
                 raise ValueError("Expected a batch of live J2 observations")
-            parts.extend((state[:, :TRAFFIC_DIM] / self.traffic_scale, state[:, TRAFFIC_DIM:]))
+            parts.extend((state[:, :layout.traffic] / self.traffic_scale, state[:, layout.traffic:]))
         if self.mode != "live":
-            if actor_obs is None or actor_obs.shape != (len(action), ACTOR_DIM):
+            if actor_obs is None or actor_obs.shape != (len(action), layout.actor_dim):
                 raise ValueError("Expected a matching batch of J2 Actor observations")
             start = 0 if self.mode == "actor_only" else 3
-            parts.extend((actor_obs[:, start:TRAFFIC_DIM] / self.traffic_scale[start:],
-                          actor_obs[:, TRAFFIC_DIM:HISTORY_END] / ACTION_SCALE,
-                          actor_obs[:, HISTORY_END:CONTROL_START] / 20.0))
+            parts.extend((actor_obs[:, start:layout.traffic] / self.traffic_scale[start:],
+                          actor_obs[:, layout.traffic:layout.history_end] / ACTION_SCALE,
+                          actor_obs[:, layout.history_end:layout.control_start] / 20.0))
             if self.mode == "actor_only":
-                parts.append(actor_obs[:, CONTROL_START:])
+                parts.append(actor_obs[:, layout.control_start:])
         if action.ndim != 2 or action.shape[1] != 2:
             raise ValueError("Expected joint 2-dimensional J2 actions")
         inputs = torch.cat((*parts, action / ACTION_SCALE), dim=-1)

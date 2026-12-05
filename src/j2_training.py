@@ -13,13 +13,13 @@ import numpy as np
 import torch
 
 from src.agents.j2_policy import (
-    ACTION_SCALE, CONDITIONAL_VARIANTS, CRITIC_STATE_DIMS, HYBRID_ACTION_VERSION, HYBRID_VARIANT,
+    ACTION_SCALE, CONDITIONAL_VARIANTS, CRITIC_STATE_DIMS, HYBRID_ACTION_VERSION, HYBRID_VARIANTS, NATIVE_HYBRID_VARIANT,
     LATERAL_ACTIONS, LATERAL_LABELS, POLICY_WIDTHS, J2Actor,
 )
 from src.agents.j2_replay import J2Replay
 from src.agents.j2_sac import J2SAC, J2SACConfig
 from src.envs.control import parse_action
-from src.envs.j2_observation import CONTROL_START
+from src.envs.j2_observation import CONTROL_DIM
 from src.envs.j2_learning import J2Collector, J2LearningEnv, REWARD_VERSION, TERMINATION_VERSION
 from src.envs.j2_driving_evaluation import DrivingEvaluation
 from src.experiment_tracking import git_metadata, sha256
@@ -33,7 +33,9 @@ from src.j2_historical_reward import (
     HISTORICAL_REWARD_PARAMETERS, HISTORICAL_REWARD_VERSION, J2HistoricalRewardEnv,
 )
 from src.j2_c_rewards import OPPORTUNITY, PREDICTED_OPPORTUNITY, ENVIRONMENTS as C_ENVIRONMENTS, PARAMETERS as C_REWARDS
-from src.j2_hybrid import HybridCollector, HybridEnv, HybridFrame, HybridReplay
+from src.j2_hybrid import HybridCollector, HybridDomain, HybridEnv, HybridFrame, HybridReplay
+from src.j2_native_hybrid import NativeHybridEnv, NativeHybridReplay, PARAMETERS as NATIVE_PARAMETERS
+from src.j2_native_rewards import VERSION as NATIVE_REWARD
 from src.j2_implicit_reward import IMPLICIT_REWARD_PARAMETERS, IMPLICIT_REWARD_VERSION, J2ImplicitRewardEnv
 from src.j2_nonlinear_reward import (
     NONLINEAR_REWARD_PARAMETERS, NONLINEAR_REWARD_VERSION, J2NonlinearRewardEnv,
@@ -89,10 +91,10 @@ def policy_action(actor, frame, device, *, deterministic, forced_mapped=None):
         action = sample.action[0].cpu().numpy()
         active = frame.lateral_mask and frame.bounds[1] > frame.bounds[0]
         frame.mapping_log.update(before=float(sample.raw_action[0, 1]), after=float(action[1]), bounds=frame.bounds,
-                                 context=frame.observation.actor[CONTROL_START:].tolist(), active=bool(active),
+                                 context=frame.observation.actor[-CONTROL_DIM:].tolist(), active=bool(active),
                                  current_channel=float(action[1] / ACTION_SCALE)
-                                 if actor.variant in ("C-full", HYBRID_VARIANT) else 0.)
-        if actor.variant == HYBRID_VARIANT and frame.lateral_mask:
+                                 if actor.variant in ("C-full", *HYBRID_VARIANTS) else 0.)
+        if actor.variant in HYBRID_VARIANTS and frame.lateral_mask:
             frame.mapping_log.update(probabilities=dict(zip(LATERAL_LABELS, sample.lateral_probabilities[0].tolist())),
                                      probability_source="policy")
         return action
@@ -204,6 +206,8 @@ class EpisodeLog:
                 **({"implicit_reward_state": step.info["implicit_reward_state"]}
                    if "implicit_reward_state" in step.info else {}),
                 "intent": intent, "control": step.info["evaluation_metrics"],
+                **({"native_reward_state": step.info["native_reward_state"]}
+                   if "native_reward_state" in step.info else {}),
                 **({"reward_events": step.info["reward_events"]} if "reward_events" in step.info else {}),
                 **({"opportunity_candidates": step.info.get("opportunity_candidates", []),
                     "legal_intents": dict(zip(LATERAL_LABELS, frame.legal_intents))}
@@ -227,7 +231,7 @@ class EpisodeLog:
                 **({"opportunity_utilization": self._opportunity_summary(),
                     "strict_effectiveness": {"confirmed": None, "evaluable": 0,
                                              "status": "requires_paired_evaluation"}}
-                   if isinstance(env, HybridEnv) else {}),
+                   if isinstance(env, HybridDomain) else {}),
                 **({"legal_mapping": {
                     "before_mean": float(np.mean(self.legal_before)), "before_std": float(np.std(self.legal_before)),
                     **{stage + "_illegal_per_nonzero": (
@@ -249,6 +253,8 @@ def _make_env(args, *, driving_evaluation=None, allow_sumo_seed_override=False):
         driving_evaluation = DrivingEvaluation(args.output / "driving", *driving)
     if parameters is not None:
         env_type = J2R0Env
+    elif getattr(args, "reward_version", None) == NATIVE_REWARD:
+        env_type = NativeHybridEnv
     elif getattr(args, "hybrid", False):
         env_type = HybridEnv
     elif getattr(args, "reward_version", None) in C_REWARDS:
@@ -271,21 +277,30 @@ def _make_env(args, *, driving_evaluation=None, allow_sumo_seed_override=False):
 
 def _resolve_reward(args, checkpoint=None):
     saved = checkpoint or {}
-    args.hybrid = saved.get("variant", getattr(args, "variant", None)) == HYBRID_VARIANT
-    default = PREDICTED_OPPORTUNITY if args.hybrid else REWARD_VERSION
+    variant = saved.get("variant", getattr(args, "variant", None))
+    args.hybrid = variant in HYBRID_VARIANTS
+    expected = NATIVE_REWARD if variant == NATIVE_HYBRID_VARIANT else PREDICTED_OPPORTUNITY
+    default = expected if args.hybrid else REWARD_VERSION
     version = getattr(args, "reward_version", None) or saved.get("reward_version", default)
     cost = getattr(args, "time_cost_per_second", None)
     saved_legal = saved.get("action_version") in (LEGAL_ACTION_VERSION, HYBRID_ACTION_VERSION)
     if getattr(args, "legal_actions", None) is None:
         args.legal_actions = args.hybrid or saved_legal
-    if args.hybrid and (version != PREDICTED_OPPORTUNITY or not args.legal_actions):
-        raise ValueError("C-Hybrid requires the frozen c44569 reward and First-Legal")
-    if args.legal_actions and version not in (IMPLICIT_REWARD_VERSION, *C_REWARDS):
+    if args.hybrid and (version != expected or not args.legal_actions):
+        raise ValueError(f"{variant} requires {expected} and First-Legal")
+    if version == NATIVE_REWARD and variant != NATIVE_HYBRID_VARIANT:
+        raise ValueError(f"{NATIVE_REWARD} requires {NATIVE_HYBRID_VARIANT}")
+    if args.legal_actions and version not in (IMPLICIT_REWARD_VERSION, NATIVE_REWARD, *C_REWARDS):
         raise ValueError("First-Legal requires the Original First implicit reward")
     if getattr(args, "resume", None) and args.legal_actions != saved_legal:
         raise ValueError("Cannot resume Replay across action domains")
     args.reward_version = version
-    if version in C_REWARDS:
+    if version == NATIVE_REWARD:
+        if cost is not None or (checkpoint and (saved.get("reward_version") != version
+                                                 or saved.get("reward_parameters") != NATIVE_PARAMETERS)):
+            raise ValueError("Incompatible C-Hybrid-Native reward configuration")
+        args.r0_parameters = None
+    elif version in C_REWARDS:
         if not args.legal_actions or cost is not None:
             raise ValueError("C reward experiments require First-Legal and a fixed reward configuration")
         if checkpoint and (saved.get("reward_version") != version or saved.get("reward_parameters") != C_REWARDS[version]):
@@ -352,7 +367,7 @@ def _resolve_training(args, state):
     values.update({key: getattr(args, key) for key in values if getattr(args, key) is not None})
     allowed_gamma = (.99, .995) if getattr(args, "r0_parameters", None) is not None else (.99,)
     if getattr(args, "reward_version", None) in C_REWARDS:
-        if args.variant not in ("C-full", HYBRID_VARIANT) or args.critic_mode != "live":
+        if args.variant not in ("C-full", *HYBRID_VARIANTS) or args.critic_mode != "live":
             raise ValueError("C reward experiments require C-full or C-Hybrid with the live Critic")
         required_gamma = .99 if args.reward_version in (OPPORTUNITY, PREDICTED_OPPORTUNITY) else .999
         allowed_gamma = (required_gamma,)
@@ -532,7 +547,8 @@ def train(args):
     trainer = J2SAC(args.variant, cfg, args.device, critic_mode=args.critic_mode)
     if args.init_weights and (args.legal_actions or state.get("action_version") in (LEGAL_ACTION_VERSION, HYBRID_ACTION_VERSION)):
         raise ValueError("First-Legal comparisons require fresh initialization and independent replay")
-    replay_type = HybridReplay if args.hybrid else LegalReplay if args.legal_actions else J2Replay
+    replay_type = (NativeHybridReplay if args.variant == NATIVE_HYBRID_VARIANT else HybridReplay if args.hybrid
+                   else LegalReplay if args.legal_actions else J2Replay)
     replay = replay_type(cfg.replay_capacity, args.seed)
     args.output.mkdir(parents=True, exist_ok=False)
     env = _make_env(args, allow_sumo_seed_override=True)
@@ -592,7 +608,7 @@ def evaluation_record(args, checkpoint, env):
         "training_steps": checkpoint["progress"]["steps"],
         "training_reward_version": checkpoint.get("reward_version"),
         "training_action_version": checkpoint.get("action_version"),
-        "evaluation_legal_actions": isinstance(env, (FirstLegalEnv, *C_ENVIRONMENTS.values())),
+        "evaluation_legal_actions": isinstance(env, (FirstLegalEnv, HybridDomain, *C_ENVIRONMENTS.values())),
         "training_max_active_steps": contract.get("max_active_steps", checkpoint.get("runtime", {}).get("max_active_steps")),
         "evaluation_seed": runtime["seed"],
         "evaluation_max_active_steps": env.max_active_steps,
@@ -644,7 +660,7 @@ def main():
         command.add_argument("--route-sha256")
         command.add_argument("--reward-version", choices=(REWARD_VERSION, R0_VERSION, SPEED_STALLED_VERSION,
                                                           HISTORICAL_REWARD_VERSION, NONLINEAR_REWARD_VERSION,
-                                                          IMPLICIT_REWARD_VERSION, *C_REWARDS))
+                                                          IMPLICIT_REWARD_VERSION, NATIVE_REWARD, *C_REWARDS))
         command.add_argument("--legal-actions", action=argparse.BooleanOptionalAction, default=None,
                              help="Use the zero-centered static action domain with j2_reward_implicit_v2")
         command.add_argument("--time-cost-per-second", type=float)

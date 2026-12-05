@@ -5,9 +5,10 @@ import numpy as np
 
 
 class MultiEgoActionHistory:
-    def __init__(self, ego_ids, hist_len=20):
+    def __init__(self, ego_ids, hist_len=20, observation_shape=(31, 3)):
         self.ego_ids = tuple(ego_ids)
         self.hist_len = hist_len
+        self.observation_shape = observation_shape
         self.histories = {}
         self.reset()
 
@@ -37,7 +38,7 @@ class MultiEgoActionHistory:
         history[0] = action
     
     def encode(self, ego_id, observation, delay=0):
-        """生成 DAROM 134 维延迟策略输入。"""
+        """拼接延迟交通、动作历史及观测年龄。"""
 
         if ego_id not in self.histories:
             raise KeyError(ego_id)
@@ -46,8 +47,8 @@ class MultiEgoActionHistory:
             observation, dtype=np.float32
         )
 
-        if obs.shape != (31, 3):
-            raise ValueError("Expected observation (31, 3)")
+        if obs.shape != self.observation_shape:
+            raise ValueError(f"Expected observation {self.observation_shape}")
 
         if not np.isfinite(obs).all():
             raise ValueError("Non-finite observation")
@@ -73,7 +74,5 @@ class MultiEgoActionHistory:
             history.reshape(-1),
             np.array([age], dtype=np.float32),
         ])
-
-        assert encoded.shape == (134,)
 
         return encoded

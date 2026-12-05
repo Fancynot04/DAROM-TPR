@@ -33,8 +33,7 @@ class HybridFrame(LegalFrame):
             raise ValueError("C-Hybrid requires an exact legal categorical intent")
 
 
-class HybridEnv(PredictedOpportunityEnv):
-    report_opportunity_candidates = True
+class HybridDomain:
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -47,6 +46,10 @@ class HybridEnv(PredictedOpportunityEnv):
         # Deduplication and replacement of valid requests stay in the executor.
         admissible = control.road in LANE_CHANGE_EDGES and control.uncertainty_reason is None
         return HybridFrame(frame.observation, frame.lateral_mask, frame.bounds if admissible else (0., 0.))
+
+
+class HybridEnv(HybridDomain, PredictedOpportunityEnv):
+    report_opportunity_candidates = True
 
 
 class HybridCollector(J2Collector):

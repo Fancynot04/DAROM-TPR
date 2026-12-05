@@ -88,3 +88,51 @@ class J2ObservationSnapshot:
         actor.setflags(write=False)
         critic.setflags(write=False)
         return cls(state.active_step, time, age, actor, critic)
+
+
+@dataclass(frozen=True)
+class ObservationLayout:
+    scale: tuple
+    native: bool = False
+
+    @property
+    def traffic(self):
+        return len(self.scale)
+
+    @property
+    def history_end(self):
+        return self.traffic + 40
+
+    @property
+    def control_start(self):
+        return self.history_end + 1
+
+    @property
+    def actor_dim(self):
+        return self.control_start + CONTROL_DIM
+
+    @property
+    def critic_dim(self):
+        return self.traffic + CONTROL_DIM
+
+    def schema(self):
+        if not self.native:
+            return observation_schema()
+        from .j2_native_observation import LIVE_DIM, VERSION, schema_fields
+        return {"version": VERSION, "fields": schema_fields(),
+                "actor": [["ego_and_route_live", 0, LIVE_DIM],
+                          ["rsu_packet_delayed", LIVE_DIM, self.traffic],
+                          ["decision_intent_history", self.traffic, self.history_end],
+                          ["observation_age_steps", self.history_end, self.control_start],
+                          ["lateral_execution", self.control_start, self.actor_dim]],
+                "critic": [["ego_and_route_live", 0, LIVE_DIM],
+                           ["rsu_packet_live", LIVE_DIM, self.traffic],
+                           ["lateral_execution", self.traffic, self.critic_dim]]}
+
+
+LEGACY_LAYOUT = ObservationLayout(TRAFFIC_SCALE)
+
+
+def native_layout():
+    from .j2_native_observation import TRAFFIC_SCALE as NATIVE_SCALE
+    return ObservationLayout(NATIVE_SCALE, native=True)

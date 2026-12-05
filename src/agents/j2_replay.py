@@ -63,8 +63,8 @@ class J2Replay:
         row = dict(actor_obs=frame.observation.actor, critic_obs=frame.observation.critic,
                    lateral_mask=frame.lateral_mask, action=transition.action, reward=transition.reward,
                    terminated=transition.terminated, truncated=transition.truncated,
-                   next_actor_obs=successor.observation.actor if successor else np.zeros(ACTOR_DIM, dtype=np.float32),
-                   next_critic_obs=successor.observation.critic if successor else np.zeros(CRITIC_DIM, dtype=np.float32),
+                   next_actor_obs=successor.observation.actor if successor else np.zeros(self.SHAPES["next_actor_obs"], dtype=np.float32),
+                   next_critic_obs=successor.observation.critic if successor else np.zeros(self.SHAPES["next_critic_obs"], dtype=np.float32),
                    next_lateral_mask=successor.lateral_mask if successor else False)
         if any(np.shape(value) != self.SHAPES[key] or not np.isfinite(value).all() for key, value in row.items()):
             raise ValueError("Invalid shape or non-finite field in J2 replay")

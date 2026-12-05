@@ -19,7 +19,7 @@ from src.envs.j2_learning import J2Collector, J2LearningEnv
 from src.experiment_tracking import sha256 as file_sha256
 from src.j2_checkpoint import read_checkpoint
 from src.j2_counterfactual_metrics import RouteStation, compare_window, delta
-from src.agents.j2_policy import HYBRID_ACTION_VERSION, HYBRID_VARIANT
+from src.agents.j2_policy import HYBRID_ACTION_VERSION, HYBRID_VARIANTS
 from src.j2_hybrid import HybridCollector, HybridEnv, HybridFrame
 from src.j2_training import _make_env, _policy_from_checkpoint, _resolve_reward, policy_action
 
@@ -392,8 +392,8 @@ def run_pair(case, root, binary):
                 or state.get("action_semantics", {}).get("lateral_mapping")):
             checkpoint_environment = {key: state[key] for key in ("reward_version", "reward_parameters", "action_version")
                                       if key in state}
-            if state.get("variant") == HYBRID_VARIANT:
-                checkpoint_environment["variant"] = HYBRID_VARIANT
+            if state.get("variant") in HYBRID_VARIANTS:
+                checkpoint_environment["variant"] = state["variant"]
             checkpoint_environment["gamma"] = state["sac"]["gamma"]
             policy["checkpoint_environment"] = checkpoint_environment
     else:
@@ -420,7 +420,7 @@ def run_pair(case, root, binary):
             repeats[name] = dict(match=all(evidence[key] == duplicate[key] for key in (*hashes, "branch_hash")),
                                  evidence=duplicate)
     eligible = not lc_evidence["split_reasons"] and not keep_evidence["split_reasons"]
-    conditional = (actor is not None and actor.variant in ("C-full", HYBRID_VARIANT)
+    conditional = (actor is not None and actor.variant in ("C-full", *HYBRID_VARIANTS)
                    and case.get("longitudinal") != "reference")
     if case.get("longitudinal") == "reference":
         policy = {**REFERENCE, "environment_checkpoint": policy.get("checkpoint")}

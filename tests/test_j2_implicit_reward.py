@@ -12,8 +12,9 @@ from src.j2_implicit_reward import (
 )
 from src.j2_checkpoint import PRE_CRITIC_MODE_HASHES
 from src.j2_critic_compat import (
-    CONDITIONAL_ENTRY_HASHES, FORWARD_OBSERVATION_ENTRY_HASHES, HYBRID_ENTRY_HASHES, OPPORTUNITY_ENTRY_HASHES,
-    PREDICTION_ENTRY_HASHES, PRE_FORWARD_OBSERVATION_ENTRY_HASHES, PRIORITY_ENTRY_HASHES, REWARD_PAIR_ENTRY_HASHES,
+    CONDITIONAL_ENTRY_HASHES, FORWARD_OBSERVATION_ENTRY_HASHES, HYBRID_ENTRY_HASHES, NATIVE_ENTRY_HASHES,
+    OPPORTUNITY_ENTRY_HASHES, PREDICTION_ENTRY_HASHES, PRE_FORWARD_OBSERVATION_ENTRY_HASHES,
+    PRE_NATIVE_ENTRY_HASHES, PRIORITY_ENTRY_HASHES, REWARD_PAIR_ENTRY_HASHES,
 )
 from src.j2_first_legal import PRE_LEGAL_HASHES
 from src.j2_checkpoint import source_hashes
@@ -149,7 +150,7 @@ def test_terminal_values_and_reviewed_entry_points(sample):
     hashes = source_hashes()
     reviewed = {**CONDITIONAL_ENTRY_HASHES, **REWARD_PAIR_ENTRY_HASHES, **OPPORTUNITY_ENTRY_HASHES,
                 **PREDICTION_ENTRY_HASHES, **FORWARD_OBSERVATION_ENTRY_HASHES, **PRIORITY_ENTRY_HASHES,
-                **HYBRID_ENTRY_HASHES}
+                **HYBRID_ENTRY_HASHES, **NATIVE_ENTRY_HASHES}
     assert all(hashes.get(key, sha256(Path(key))) == value for key, value in reviewed.items())
 
 
@@ -200,7 +201,8 @@ def test_previous_checkpoint_resume_remains_strict():
                     termination_version="existing", train_seed=44, source_hashes=source_hashes())
     hashes = contract["source_hashes"]
     shared = {key: digest for key, digest in PRE_FORWARD_OBSERVATION_ENTRY_HASHES.items() if key in hashes}
-    saved = {**contract, "source_hashes": {**hashes, **shared, **PRE_CRITIC_MODE_HASHES,
+    prior = {key: digest for key, digest in PRE_NATIVE_ENTRY_HASHES.items() if key in hashes}
+    saved = {**contract, "source_hashes": {**hashes, **prior, **shared, **PRE_CRITIC_MODE_HASHES,
                                            **PRE_LEGAL_HASHES, **PREVIOUS_ENTRY_HASHES}}
     state = dict(**saved, contract=saved, version=2, kind="resume", episode_boundary=True,
                  progress=dict(steps=1, episodes=1, warmup_steps=1, replay_size=1,

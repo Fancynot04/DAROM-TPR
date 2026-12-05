@@ -87,3 +87,33 @@ PRE_HYBRID_ENTRY_HASHES = {
     "src/agents/j2_sac.py": "f0d5db28c1d36a9a9af06d8d9f1a4692dd20ed0590fe1a62ea2168f77b143975",
     **{key: digest for key, digest in PRIORITY_ENTRY_HASHES.items() if not key.startswith("src/envs/")},
 }
+
+
+# C-Hybrid-Native changes add a separate observation and reward contract.
+PRE_NATIVE_ENTRY_HASHES = {
+    "src/agents/j2_darom_encoder.py": "cc8927fdc80a7f379830e60bca84f83715b57182d62ce0943c73f0c148142ffd",
+    "src/agents/j2_policy.py": "f573c25b06d18417ee708fe42ffa7a7b44d298af273d8dfdfb1656e5ebf9e122",
+    "src/agents/j2_replay.py": "be08956376b234675eb425ad823665e58e9be2f1b10d2b97ede90f3d9fb10b1e",
+    "src/agents/j2_sac.py": "53bcd14ddb193380826f6db382444424d9f21e2e8d05f2461b7700dff1204ddb",
+    "src/envs/action_history.py": "eea99ae15200a95948dfa11f0a169129f930ff370c520be6ab8b04a888023660",
+    "src/envs/episode.py": "2116920a2798024eb962c8d5155efa417d98df4d810f6e330932016776d695e1",
+    "src/envs/j2_driving_samples.py": "247f314d6f003ed007d8698e7e00f1512e2102191fc1c7e7f7ebdc17d9f17be8",
+    "src/envs/j2_observation.py": "b8d7d3b613980137345069b4bc60f8fdea5f226add6e794ab452e90c4b5ad00c",
+    "src/j2_checkpoint.py": "cf9e6649e5560e3ec1f22616e7b79375671906d747fec841c8ca8c4d1aee2dbd",
+    "src/j2_hybrid.py": "b0e3be7424baa989c09cee7dc9a26e1482e7af4bf0d780986e111b851bcc5fbd",
+    "src/j2_training.py": "339db84dd30edf8185c92c85d421a930aa94884bb18f1a01b392d43076be3ab8",
+}
+
+NATIVE_ENTRY_HASHES = {
+    "src/agents/j2_darom_encoder.py": "17fade93a0f5da99d088845ba9e21954c433e11f3a3496c95aa75d43ea7914f9",
+    "src/agents/j2_policy.py": "2e6cc501d7ea833fa7b533bd119ab3d15c656c378f2bf5c7f72a4940cc423649",
+    "src/agents/j2_replay.py": "efbd8b978d498c2d8c13b6ce17fed42377b1319555e4f4667d6bee375c72010e",
+    "src/agents/j2_sac.py": "4cb79d11f0b18ef6c8467dbb466fa87735785864662dcdc45c0069c77c5ba346",
+    "src/envs/action_history.py": "206fb75ba6df8a8369eaf850cbca16674d1a97ff6d8fdf90e644498fd4e3843a",
+    "src/envs/episode.py": "8ee38ca090d6e6b6f04145487f22624994d8f18bd0aa121bb8af0fcbbc4db100",
+    "src/envs/j2_driving_samples.py": "e2c57a562d4fdec40ad7efbca01036340e747048f40e76085da63a1189dc5b7d",
+    "src/envs/j2_observation.py": "1cb448002b76d2d82275c44ba819a9665bd4a1f0940ccdef6bf0dcdd35ef19f5",
+    "src/j2_checkpoint.py": "824b3490f99f03f5a147a74f8de5793cbdf287df24f046e607f2296d18752589",
+    "src/j2_hybrid.py": "9043675b87a050225994818f78b3b3cfe4cfe417556790e8f94b1fec1a36b3f0",
+    "src/j2_training.py": "95f086265fee8d3cde29b7278facc7b7fb0e31548db7ea04c0b9d2a8a9056f75",
+}

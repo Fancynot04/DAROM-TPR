@@ -256,6 +256,16 @@ class DrivingEpisode:
             }
         return values
 
+    def _active_observation(self, ego_id):
+        return build_observation(
+            self.world.conn,
+            ego_id=ego_id,
+            radius=self.OBS_RADIUS_M,
+            num_entities=self.OBS_SHAPE[0],
+            forward_radius=self.OBS_FORWARD_RADIUS_M,
+            prioritize_own_lane_leader=self.PRIORITIZE_OWN_LANE_LEADER,
+        ).observation.copy()
+
     def _build_output(self):
         """分别生成每辆 Ego 的观测和信息。"""
 
@@ -267,16 +277,7 @@ class DrivingEpisode:
             state = ego.state
 
             if state.status == "active":
-                result = build_observation(
-                    conn,
-                    ego_id=ego_id,
-                    radius=self.OBS_RADIUS_M,
-                    num_entities=self.OBS_SHAPE[0],
-                    forward_radius=self.OBS_FORWARD_RADIUS_M,
-                    prioritize_own_lane_leader=self.PRIORITIZE_OWN_LANE_LEADER,
-                )
-
-                observation = result.observation.copy()
+                observation = self._active_observation(ego_id)
             elif state.status == "finished":
                 observation = self.observations.get(
                     ego_id,

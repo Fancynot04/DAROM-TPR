@@ -28,7 +28,7 @@ def conflict(net_gap, closing):
                 drac_mps2=closing ** 2 / (2 * net_gap) if net_gap > 0 else None)
 
 
-def sample(env, watch=(), *, collisions=(), arrivals=(), emergency_stops=()):
+def sample(env, watch=(), *, collisions=(), arrivals=(), emergency_stops=(), adjacent_internal=False):
     conn = env.world.conn
     vehicle, sim = conn.vehicle, conn.simulation
     present = set(vehicle.getIDList())
@@ -108,7 +108,7 @@ def sample(env, watch=(), *, collisions=(), arrivals=(), emergency_stops=()):
         if not offset:
             leader, follower = vehicle.getLeader(EGO, 100.0), vehicle.getFollower(EGO, 100.0)
             front, rear = (leader,) if leader else (), (follower,) if follower else ()
-        elif road.startswith(":"):
+        elif road.startswith(":") and not adjacent_internal:
             continue
         elif offset > 0:
             front, rear = vehicle.getLeftLeaders(EGO), vehicle.getLeftFollowers(EGO)

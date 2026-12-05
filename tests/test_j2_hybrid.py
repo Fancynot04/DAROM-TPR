@@ -18,7 +18,7 @@ from src.j2_c_rewards import PARAMETERS, PREDICTED_OPPORTUNITY
 from src.j2_checkpoint import (
     episode_traffic, evaluation_payload, restore_training, source_hashes, training_state, validate_resume, validate_weights,
 )
-from src.j2_critic_compat import PRE_HYBRID_ENTRY_HASHES
+from src.j2_critic_compat import PRE_HYBRID_ENTRY_HASHES, PRE_NATIVE_ENTRY_HASHES
 from src.j2_first_legal import LegalReplay, lateral_bounds
 from src.j2_hybrid import HybridEnv, HybridFrame, HybridReplay
 from src.j2_training import EpisodeLog, _resolve_reward, policy_action, warmup_action
@@ -277,7 +277,8 @@ def test_frozen_continuous_checkpoint_source_compatibility():
     names = ("variant", "critic_mode", "sac", "reward_version", "termination_version", "train_seed", "reward_parameters")
     contract = {key: state[key] for key in names}
     contract.update(traffic={"strategy": "train_seed_plus_episode_index_v1", "seed": 42}, source_hashes=hashes)
-    historical = {**contract, "source_hashes": {**hashes, **PRE_HYBRID_ENTRY_HASHES}}
+    historical = {**contract, "source_hashes": {**hashes, **{key: value for key, value in PRE_NATIVE_ENTRY_HASHES.items() if key in hashes},
+                                                  **PRE_HYBRID_ENTRY_HASHES}}
     state.update(kind="resume", episode_boundary=True, next_traffic=episode_traffic(contract, 1),
                  replay={"size": 1, "position": 1}, contract=historical)
     validate_resume(state, contract)
