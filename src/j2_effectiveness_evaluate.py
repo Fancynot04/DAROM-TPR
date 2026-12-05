@@ -14,6 +14,7 @@ from src.j2_checkpoint import read_checkpoint
 from src.j2_first_evaluation import evaluate_episode
 from src.j2_lane_effectiveness import evaluate_archives, write
 from src.agents.j2_policy import POLICY_WIDTHS
+from src.j2_hybrid import HybridCollector
 from src.j2_training import (
     EpisodeLog, evaluation_record, _append_json, _make_env, _policy_from_checkpoint, _resolve_reward, policy_action,
 )
@@ -65,7 +66,7 @@ def run(args):
     actor, progress = _policy_from_checkpoint(checkpoint, args.device, args.variant)
     args.output.mkdir(parents=True, exist_ok=False)
     env = _make_env(args, driving_evaluation=DrivingEvaluation(args.output / "driving"))
-    collector = J2Collector(env)
+    collector = (HybridCollector if args.hybrid else J2Collector)(env)
     log = EpisodeLog()
     steps = 0
     try:
@@ -90,6 +91,13 @@ def run(args):
     first = evaluate_episode(args.output, args.output / "first",
                              execute=getattr(args, "counterfactual", False),
                              limit=getattr(args, "counterfactual_limit", None), binary=args.sumo_binary)
+    if args.hybrid:
+        report = first["summary"]
+        summary["strict_effectiveness"] = dict(
+            confirmed=report["effective"] if report["evaluable"] else None, evaluable=report["evaluable"],
+            completed=report["completed"], status="paired" if report["evaluable"] else "no_evaluable_pair",
+        )
+        write(args.output / "summary.json", summary)
     metrics = evaluate_archives(args.output / "effectiveness", episode_roots=(args.output / "driving",),
                                 pair_roots=(args.output / "first" / "pairs",))
     metrics["episodes"]["effective_lane_changes"] = first["summary"]

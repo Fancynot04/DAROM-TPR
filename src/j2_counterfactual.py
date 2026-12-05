@@ -19,6 +19,8 @@ from src.envs.j2_learning import J2Collector, J2LearningEnv
 from src.experiment_tracking import sha256 as file_sha256
 from src.j2_checkpoint import read_checkpoint
 from src.j2_counterfactual_metrics import RouteStation, compare_window, delta
+from src.agents.j2_policy import HYBRID_ACTION_VERSION, HYBRID_VARIANT
+from src.j2_hybrid import HybridCollector, HybridEnv, HybridFrame
 from src.j2_training import _make_env, _policy_from_checkpoint, _resolve_reward, policy_action
 
 
@@ -145,6 +147,8 @@ def eligibility(env, frame, sample, direction, expected):
         reasons.append("physical_movement_or_live_request_or_unknown")
     if not (adjacent.get("mapping_status") == "mapped" and adjacent.get("legal_lateral_neighbor")):
         reasons.append("unverified_candidate_lane")
+    if isinstance(frame, HybridFrame) and not frame.legal_intents[0 if direction > 0 else 2]:
+        reasons.append("categorical_intent_disallowed")
     if ego and any(ego.get(key) != value for key, value in expected.items()):
         reasons.append("unexpected_replayed_road_or_lane")
     if env.has_pre_action_missed_exit():
@@ -214,7 +218,7 @@ def branch_run(case, output, binary, prefix, actor, treatment, checkpoint_enviro
                                route_sha256=case.get("route_sha256"))
         _resolve_reward(args, checkpoint_environment)
         env = _make_env(args, driving_evaluation=driving)
-    collector = J2Collector(env)
+    collector = (HybridCollector if isinstance(env, HybridEnv) else J2Collector)(env)
     extras, steps = {}, []
     prefix_evidence = sha256()
     start = perf_counter()
@@ -266,6 +270,8 @@ def branch_run(case, output, binary, prefix, actor, treatment, checkpoint_enviro
                         vehicle = env.world.conn.vehicle
                         return_right = (frame.lateral_mask and vehicle.getRoadID(EGO) in ("E76", "E77")
                                         and vehicle.getLaneIndex(EGO) > 0 and frame.observation.actor[0] < 380)
+                        if isinstance(frame, HybridFrame):
+                            return_right = return_right and frame.legal_intents[2]
                         lateral = -5. if return_right else 0.
                     proposal = [reference_acceleration(env), None]
                 else:
@@ -382,8 +388,12 @@ def run_pair(case, root, binary):
         actor, _ = _policy_from_checkpoint(state, "cpu", case.get("variant"))
         policy = dict(name=f"deterministic_actor_{actor.variant}", checkpoint=str(checkpoint),
                       checkpoint_sha256=file_sha256(checkpoint), variant=actor.variant)
-        if case.get("checkpoint_environment") or state.get("action_semantics", {}).get("lateral_mapping"):
-            checkpoint_environment = {key: state[key] for key in ("reward_version", "reward_parameters", "action_version") if key in state}
+        if (case.get("checkpoint_environment") or state.get("action_version") == HYBRID_ACTION_VERSION
+                or state.get("action_semantics", {}).get("lateral_mapping")):
+            checkpoint_environment = {key: state[key] for key in ("reward_version", "reward_parameters", "action_version")
+                                      if key in state}
+            if state.get("variant") == HYBRID_VARIANT:
+                checkpoint_environment["variant"] = HYBRID_VARIANT
             checkpoint_environment["gamma"] = state["sac"]["gamma"]
             policy["checkpoint_environment"] = checkpoint_environment
     else:
@@ -410,7 +420,8 @@ def run_pair(case, root, binary):
             repeats[name] = dict(match=all(evidence[key] == duplicate[key] for key in (*hashes, "branch_hash")),
                                  evidence=duplicate)
     eligible = not lc_evidence["split_reasons"] and not keep_evidence["split_reasons"]
-    conditional = (actor is not None and actor.variant == "C-full" and case.get("longitudinal") != "reference")
+    conditional = (actor is not None and actor.variant in ("C-full", HYBRID_VARIANT)
+                   and case.get("longitudinal") != "reference")
     if case.get("longitudinal") == "reference":
         policy = {**REFERENCE, "environment_checkpoint": policy.get("checkpoint")}
     treatment_match = bool(lc["steps"] and keep["steps"] and lc["intent"] and keep["intent"]

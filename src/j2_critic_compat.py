@@ -23,3 +23,67 @@ REWARD_PAIR_ENTRY_HASHES = {
     "src/j2_first_legal.py": "0d18790deeaa03e28f09506206c1f433147f043bc08242e77465da53a8d0f64b",
     "src/j2_implicit_reward.py": "6654510ad10004323c91d0f9fc3488b6cf667be6ff54ccb348447425708a8d45",
 }
+
+OPPORTUNITY_ENTRY_HASHES = {
+    "src/j2_checkpoint.py": "e7aae7826485bf26d34bd3824774cd41f09a30af6ad0cae4a9dbe9c1f821d76b",
+    "src/j2_training.py": "fadf3a016ceab890b741af73fa24b8e3ab644bace9efed3e2ca47107b17549b7",
+    "src/j2_c_rewards.py": "aeb5ac4e2d644a250c8d011bbea490f3c338757a9df212dc9ad7557964c62572",
+}
+
+PRE_OPPORTUNITY_ENTRY_HASHES = {
+    "src/j2_checkpoint.py": "210bc615dba38ef499e892529fe231c9fff5279dcff11ff9dd0c6477c097880f",
+    "src/j2_training.py": "21ef190d89ef66a277316fbd4077064b3b1eb1ee1d275d708d7899354951dbd5",
+    "src/j2_c_rewards.py": "2e655ac26b488d59201a019f3ceaa72569fca99e9ab639a5a1d9aef2f7d38bc6",
+}
+
+PREDICTION_ENTRY_HASHES = {
+    "src/j2_checkpoint.py": "6a7eeeff1cbdf2d33cf379b6eb1dcc7ddda19f63207442fee5ed35e25206b64c",
+    "src/j2_training.py": "75923e45b60c8f1fa50c2257bc2028b031b1ba7aed26530956124413698e19e7",
+    "src/j2_c_rewards.py": "f47984e1943a348504d6804266fe5bd426f75f315261775a8ffc7bcfa90f56f3",
+}
+
+FORWARD_OBSERVATION_ENTRY_HASHES = {
+    "src/envs/episode.py": "86eeaebf0cbe6d3e7bae9a50cff139ad78ad1dd20acf9b3568cdda004cdc2610",
+    "src/envs/observation.py": "19b887cb33d05a5130f0721e59542c6a5c8fe73ae567dda9606a596ffa2c02f0",
+    "src/j2_c_rewards.py": "9e1264f78934ea3a839b00cceb964ba51fcd64acdd95bad6eb5423c2dc2183f5",
+    "src/j2_checkpoint.py": "a1b36b8ebc410c2c5e5b3c7568f915e787f1d2ca76e00646da642df31ba3cab2",
+}
+
+PRE_FORWARD_OBSERVATION_ENTRY_HASHES = {
+    "src/envs/episode.py": "f7761fdb69b0f08fa3838c9618591eb1de9dcdb9877e97073088de514f111c8f",
+    "src/envs/observation.py": "d937745d920b78e99c160f091e928e6c147d484b8dc77d05bd545b9e8e0f225d",
+    "src/j2_c_rewards.py": "f47984e1943a348504d6804266fe5bd426f75f315261775a8ffc7bcfa90f56f3",
+    "src/j2_checkpoint.py": "6a7eeeff1cbdf2d33cf379b6eb1dcc7ddda19f63207442fee5ed35e25206b64c",
+}
+
+PRIORITY_ENTRY_HASHES = {
+    "src/envs/episode.py": "2116920a2798024eb962c8d5155efa417d98df4d810f6e330932016776d695e1",
+    "src/envs/observation.py": "07fc0c09b3d6427b4beace93f895e7a03454ac521085d6891353e17eafe1b28f",
+    "src/j2_c_rewards.py": "b603a7b0d66a64db671c302932c23ef3dba30256e0bad0abe209b9a6cb7139cb",
+    "src/j2_checkpoint.py": "8b9ba30fed5f9b5742096fe4f1f63297e71449105744ace0a202fb2018ecf001",
+    "src/j2_training.py": "75923e45b60c8f1fa50c2257bc2028b031b1ba7aed26530956124413698e19e7",
+}
+
+PRE_PRIORITY_ENTRY_HASHES = {
+    "src/envs/episode.py": "86eeaebf0cbe6d3e7bae9a50cff139ad78ad1dd20acf9b3568cdda004cdc2610",
+    "src/envs/observation.py": "19b887cb33d05a5130f0721e59542c6a5c8fe73ae567dda9606a596ffa2c02f0",
+    "src/j2_c_rewards.py": "9e1264f78934ea3a839b00cceb964ba51fcd64acdd95bad6eb5423c2dc2183f5",
+    "src/j2_checkpoint.py": "a1b36b8ebc410c2c5e5b3c7568f915e787f1d2ca76e00646da642df31ba3cab2",
+    "src/j2_training.py": "75923e45b60c8f1fa50c2257bc2028b031b1ba7aed26530956124413698e19e7",
+}
+
+# C-Hybrid dispatch is opt-in. These reviewed edits preserve the frozen
+# continuous update, reward and replay semantics for existing checkpoints.
+HYBRID_ENTRY_HASHES = {
+    "src/agents/j2_policy.py": "f573c25b06d18417ee708fe42ffa7a7b44d298af273d8dfdfb1656e5ebf9e122",
+    "src/agents/j2_sac.py": "53bcd14ddb193380826f6db382444424d9f21e2e8d05f2461b7700dff1204ddb",
+    "src/j2_checkpoint.py": "cf9e6649e5560e3ec1f22616e7b79375671906d747fec841c8ca8c4d1aee2dbd",
+    "src/j2_training.py": "339db84dd30edf8185c92c85d421a930aa94884bb18f1a01b392d43076be3ab8",
+    "src/j2_c_rewards.py": "7a3c003ecd397ff80a1558e7adfe53697274d6a150d5434f040ef644072f7128",
+}
+
+PRE_HYBRID_ENTRY_HASHES = {
+    "src/agents/j2_policy.py": "36e08ef5530287bea18b6d1fb7946af7916c313b1a6cad39a4f8196566efa69a",
+    "src/agents/j2_sac.py": "f0d5db28c1d36a9a9af06d8d9f1a4692dd20ed0590fe1a62ea2168f77b143975",
+    **{key: digest for key, digest in PRIORITY_ENTRY_HASHES.items() if not key.startswith("src/envs/")},
+}

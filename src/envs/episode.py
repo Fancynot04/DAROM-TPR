@@ -32,6 +32,8 @@ class DrivingEpisode:
     _driving_recorder = None
     OBS_SHAPE = (31, 3)
     OBS_RADIUS_M = 50.0
+    OBS_FORWARD_RADIUS_M = None
+    PRIORITIZE_OWN_LANE_LEADER = False
     DEFAULT_MAX_ACTIVE_STEPS = 2500
 
     def __init__(
@@ -270,6 +272,8 @@ class DrivingEpisode:
                     ego_id=ego_id,
                     radius=self.OBS_RADIUS_M,
                     num_entities=self.OBS_SHAPE[0],
+                    forward_radius=self.OBS_FORWARD_RADIUS_M,
+                    prioritize_own_lane_leader=self.PRIORITIZE_OWN_LANE_LEADER,
                 )
 
                 observation = result.observation.copy()

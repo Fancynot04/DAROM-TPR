@@ -12,13 +12,23 @@ from uuid import uuid4
 import numpy as np
 import torch
 
-from src.agents.j2_policy import ACTION_SCALE, CONDITIONAL_VARIANTS, CONDITION_DIM, CRITIC_STATE_DIMS, POLICY_WIDTHS
+from src.agents.j2_policy import (
+    ACTION_SCALE, CONDITIONAL_VARIANTS, CONDITION_DIM, CRITIC_STATE_DIMS,
+    HYBRID_ACTION_VERSION, HYBRID_VARIANT, LATERAL_ACTIONS, LATERAL_LABELS, POLICY_WIDTHS,
+)
+from src.agents.j2_sac import LAT_TARGET_FRACTION, LON_TARGET_ENTROPY
 from src.envs.j2_common import EGO_ROUTE, VERSION
 from src.envs.j2_learning import REWARD_VERSION, TERMINATION_VERSION
 from src.envs.j2_observation import observation_schema
 from src.experiment_tracking import atomic_write, runtime_versions, sha256
-from src.j2_c_rewards import PARAMETERS as C_REWARDS
-from src.j2_critic_compat import PRE_REWARD_PAIR_HASHES, REWARD_PAIR_ENTRY_HASHES, CONDITIONAL_ENTRY_HASHES, CRITIC_MODE_ENTRY_HASHES, PRE_CONDITIONAL_LEGAL_HASH
+from src.j2_c_rewards import OPPORTUNITY, PREDICTED_OPPORTUNITY, PARAMETERS as C_REWARDS
+from src.j2_critic_compat import (
+    CONDITIONAL_ENTRY_HASHES, CRITIC_MODE_ENTRY_HASHES, FORWARD_OBSERVATION_ENTRY_HASHES, HYBRID_ENTRY_HASHES,
+    OPPORTUNITY_ENTRY_HASHES, PRE_CONDITIONAL_LEGAL_HASH, PREDICTION_ENTRY_HASHES,
+    PRE_FORWARD_OBSERVATION_ENTRY_HASHES, PRE_OPPORTUNITY_ENTRY_HASHES,
+    PRE_HYBRID_ENTRY_HASHES, PRE_PRIORITY_ENTRY_HASHES, PRIORITY_ENTRY_HASHES,
+    PRE_REWARD_PAIR_HASHES, REWARD_PAIR_ENTRY_HASHES,
+)
 from src.j2_first_legal import ACTION_VERSION as LEGAL_ACTION_VERSION, PRE_LEGAL_HASHES, REVIEWED_ENTRY_HASHES
 from src.j2_historical_reward import HISTORICAL_ENTRY_HASHES, HISTORICAL_REWARD_VERSION
 from src.j2_implicit_reward import IMPLICIT_REWARD_VERSION
@@ -53,12 +63,20 @@ def network_layout(variant, critic_mode="live"):
     heads = [[256, width, width, 2]] if variant == "A" else [[256, width, width, 1] for _ in range(2)]
     if variant in CONDITIONAL_VARIANTS:
         heads[0][0] += CONDITION_DIM  # longitudinal, then lateral
+    if variant == HYBRID_VARIANT:
+        heads[1][-1] = len(LATERAL_LABELS)
     return {"encoder": {"traffic": [93, 64, 64], "gru": [20, 2, 64], "fusion": [134, 128, 256]},
             "policy_heads": heads,
             "twin_q": [CRITIC_STATE_DIMS[critic_mode] + 2, 256, 256, 1]}
 
 
 def model_contract(variant, legal=False, critic_mode="live"):
+    if variant == HYBRID_VARIANT:
+        return {"variant": variant, "network_version": NETWORK_VERSION, "networks": network_layout(variant, critic_mode),
+                "critic_mode": critic_mode, "observation": observation_schema(), "action_version": HYBRID_ACTION_VERSION,
+                "action_semantics": {**ACTION_SEMANTICS, "replay": "longitudinal_and_categorical_intent",
+                                     "lateral_encoding": dict(zip(LATERAL_LABELS, LATERAL_ACTIONS)),
+                                     "off_cycle": 0., "log_density": "normalized_tanh_and_categorical"}}
     return {"variant": variant, "network_version": NETWORK_VERSION, "networks": network_layout(variant, critic_mode),
             "critic_mode": critic_mode,
             "observation": observation_schema(), "action_version": LEGAL_ACTION_VERSION if legal else ACTION_VERSION, "action_semantics":
@@ -108,13 +126,19 @@ def training_contract(trainer, env, seed, checkpoint_every, device, *, replay_fi
         hashes["src/j2_nonlinear_reward.py"] = sha256(Path(__file__).with_name("j2_nonlinear_reward.py"))
     if reward_version in (NONLINEAR_REWARD_VERSION, IMPLICIT_REWARD_VERSION):
         hashes["src/j2_historical_reward.py"] = sha256(Path(__file__).with_name("j2_historical_reward.py"))
-    legal = runtime.get("action_version") == LEGAL_ACTION_VERSION
+    legal = runtime.get("action_version") in (LEGAL_ACTION_VERSION, HYBRID_ACTION_VERSION)
     if legal:
         hashes["src/j2_first_legal.py"] = sha256(Path(__file__).with_name("j2_first_legal.py"))
+    hybrid = trainer.actor.variant == HYBRID_VARIANT
+    if hybrid:
+        hashes["src/j2_hybrid.py"] = sha256(Path(__file__).with_name("j2_hybrid.py"))
     return {**model_contract(trainer.actor.variant, legal, trainer.critic.mode), "sac": asdict(trainer.config), "train_seed": seed,
+            **({"hybrid_sac": {"lon_target_entropy": LON_TARGET_ENTROPY, "lat_target_fraction": LAT_TARGET_FRACTION}}
+               if hybrid else {}),
             "reward_version": reward_version, "reward_config": asdict(tracker.config),
             **({"reward_parameters": dict(env.reward_parameters)} if reward_source else {}),
             "reward_protocol": asdict(tracker.protocol),
+            **({"neighbor_observation": dict(runtime["neighbor_observation"])} if "neighbor_observation" in runtime else {}),
             "termination_version": getattr(env, "termination_version", TERMINATION_VERSION),
             "max_active_steps": env.max_active_steps,
             "traffic": {"strategy": TRAFFIC_STRATEGY, "seed": seed, "config_seed": env.j2_world.config_seed,
@@ -146,6 +170,9 @@ def validate_weights(state, expected_variant=None):
     mode = state.get("critic_mode", "live")
     if mode not in CRITIC_STATE_DIMS:
         raise ValueError(f"Incompatible J2 critic_mode: {mode}")
+    if variant == HYBRID_VARIANT and (mode != "live" or version != CHECKPOINT_VERSION
+                                      or state.get("action_version") != HYBRID_ACTION_VERSION):
+        raise ValueError("Incompatible C-Hybrid checkpoint")
     expected = model_contract(variant, state.get("action_version") == LEGAL_ACTION_VERSION, mode)
     if "critic_mode" not in state:
         expected.pop("critic_mode")
@@ -181,9 +208,36 @@ def validate_resume(state, contract):
         raise ValueError("Incompatible J2 full resume: critic_mode")
     missing = sorted(key for key, value in contract.items() if saved_contract.get(key) != value)
     version = contract["reward_version"]
-    if "source_hashes" in missing and state.get("reward_version") == version:
+    if "source_hashes" in missing and state.get("reward_version") == version and contract["variant"] != HYBRID_VARIANT:
         hashes = contract["source_hashes"]
-        if (version not in C_REWARDS and all(hashes.get(k) == v for k, v in REWARD_PAIR_ENTRY_HASHES.items()
+        if all(hashes[key] == digest for key, digest in HYBRID_ENTRY_HASHES.items() if key in hashes):
+            hashes = {**hashes, **{key: digest for key, digest in PRE_HYBRID_ENTRY_HASHES.items() if key in hashes}}
+            if saved_contract.get("source_hashes") == hashes:
+                missing.remove("source_hashes")
+        if (version != PREDICTED_OPPORTUNITY and
+                "source_hashes" in missing and
+                all(hashes[key] == digest for key, digest in PRIORITY_ENTRY_HASHES.items() if key in hashes)):
+            hashes = {**hashes, **{key: digest for key, digest in PRE_PRIORITY_ENTRY_HASHES.items() if key in hashes}}
+            if saved_contract.get("source_hashes") == hashes:
+                missing.remove("source_hashes")
+        if ("source_hashes" in missing and version != PREDICTED_OPPORTUNITY and "neighbor_observation" not in contract and
+                all(hashes[key] == digest for key, digest in FORWARD_OBSERVATION_ENTRY_HASHES.items() if key in hashes)):
+            hashes = {**hashes, **{key: digest for key, digest in PRE_FORWARD_OBSERVATION_ENTRY_HASHES.items()
+                                   if key in hashes}}
+            if saved_contract.get("source_hashes") == hashes:
+                missing.remove("source_hashes")
+        if ("source_hashes" in missing and version != PREDICTED_OPPORTUNITY and
+                all(hashes[key] == digest for key, digest in PREDICTION_ENTRY_HASHES.items() if key in hashes)):
+            hashes = {**hashes, **{key: digest for key, digest in OPPORTUNITY_ENTRY_HASHES.items() if key in hashes}}
+            if saved_contract.get("source_hashes") == hashes:
+                missing.remove("source_hashes")
+        if ("source_hashes" in missing and version != OPPORTUNITY and
+                all(hashes[key] == digest for key, digest in OPPORTUNITY_ENTRY_HASHES.items() if key in hashes)):
+            hashes = {**hashes, **{key: digest for key, digest in PRE_OPPORTUNITY_ENTRY_HASHES.items()
+                                   if key in hashes}}
+            if saved_contract.get("source_hashes") == hashes:
+                missing.remove("source_hashes")
+        if ("source_hashes" in missing and version not in C_REWARDS and all(hashes.get(k) == v for k, v in REWARD_PAIR_ENTRY_HASHES.items()
                                              if k not in ("src/j2_implicit_reward.py", "src/j2_first_legal.py") or k in hashes)):
             hashes = {**hashes, **{k: PRE_REWARD_PAIR_HASHES[k] for k in REWARD_PAIR_ENTRY_HASHES if k in hashes}}
             if state["contract"].get("source_hashes") == hashes:
@@ -284,13 +338,18 @@ def evaluation_payload(trainer, progress, runtime, seed):
             "runtime": runtime, "train_seed": seed, "progress": dict(progress), "actor": trainer.actor.state_dict()}
 
 
+def _optimizer_names(trainer):
+    return ("actor", "critic", "alpha", "lat_alpha") if trainer.actor.variant == HYBRID_VARIANT else ("actor", "critic", "alpha")
+
+
 def training_state(trainer, progress, contract, runtime, warmup, device):
+    hybrid = trainer.actor.variant == HYBRID_VARIANT
     return {**evaluation_payload(trainer, progress, runtime, contract["train_seed"]),
             "contract": contract, "critic": trainer.critic.state_dict(),
             "target_critic": trainer.target_critic.state_dict(), "alpha": float(trainer.log_alpha.detach().exp()),
             "log_alpha": trainer.log_alpha.detach(), "rng": capture_rng(warmup, device),
-            "optimizers": {name: getattr(trainer, f"{name}_optimizer").state_dict()
-                           for name in ("actor", "critic", "alpha")}}
+            **({"log_lat_alpha": trainer.log_lat_alpha.detach()} if hybrid else {}),
+            "optimizers": {name: getattr(trainer, f"{name}_optimizer").state_dict() for name in _optimizer_names(trainer)}}
 
 
 def resume_payload(trainer, replay, progress, contract, runtime, warmup, device, collector):
@@ -320,11 +379,16 @@ def final_snapshot_payload(trainer, replay, progress, contract, runtime, warmup,
 
 
 def restore_training(state, trainer, replay):
+    names = _optimizer_names(trainer)
+    if set(names) != set(state["optimizers"]):
+        raise ValueError("Incompatible J2 optimizer state")
     for name in ("actor", "critic", "target_critic"):
         getattr(trainer, name).load_state_dict(state[name], strict=True)
     with torch.no_grad():
         trainer.log_alpha.copy_(state["log_alpha"])
-    for name in ("actor", "critic", "alpha"):
+        if trainer.actor.variant == HYBRID_VARIANT:
+            trainer.log_lat_alpha.copy_(state["log_lat_alpha"])
+    for name in names:
         getattr(trainer, f"{name}_optimizer").load_state_dict(state["optimizers"][name])
     replay.load_state_dict(state["replay"])
 

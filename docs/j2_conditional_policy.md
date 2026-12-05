@@ -168,3 +168,75 @@ cd /home/cyl/experiments/c-full-rewards-3336cd-v2 && sha256sum --quiet -c snapsh
 额外的本机 C-full 同状态机制验证使用 smoke 模型、Medium-44002 第 135 步，Actor 和参考纵向各有一对分支。两对均通过预状态与干预核对。Actor 配对两支均碰撞，参考纵向换道支到达、保持支碰撞。两对均有分支未满 20 s，此锚点不产生可判定的 20 s 严格效率机会。
 
 正式训练及正式留出评估尚未执行；现有结果只验证动作条件与梯度传递、接口、存储和短程运行。历史实验提出的探索退化、稀疏经验、Q 排序错误与稳定后的协同改善，均须在正式配对研究中分别检验。
+
+## 3M 安全与效率换道实验 cd29f2
+
+C-full 的独立奖励版本 `j2_c_original_safe2_opportunity_v1` 使用每个 0.1 s 步 γ=0.99。C-Original 本车道前、后风险各乘 2，机动风险峰值增量系数从 0.5 增到 1。整窗保持且错过已经确认的主线效率机会时，每窗扣 0.2。候选由实时交通按 7a2930 主筛查判定，合流后使用 4 s 前后车净距预测、至少 2 m/s 预期速度优势及出口距离余量。同一路段、源车道、目标车道、约束前车连续三个横向到期帧即确认，有同目标存活请求或物理运动时免责。窗口只代表几何候选，物理完成和实际效率收益另计。
+
+使用与 3336cd 相同的 C-full、live Critic、First-Legal、Medium-44002 训练需求、模型种子 42 和逐回合 SUMO 种子。4090-1 从零训练 3M 步，每 500k 在冻结需求 8820001–8820050 上验证，最终 3M 在 8830001–8830100 上测试一次。
+
+## C-Hybrid
+
+c44569 是实验档案短 ID，运行快照基于 Git 提交 `f480c3c8376dd9c15363a2cc2f9154acb15466ea`，补丁 SHA-256 为 `20da1a4c8eacab48174d93cf52ee88ca488ec9933b43ed8bf9c0250da5c0a8fd`。`--variant C-Hybrid` 默认使用该快照的 `j2_c_original_safe2_predicted_opportunity_v2` 和 First-Legal，训练 seed 42，SUMO seed 为训练 seed 加从零开始的回合编号。
+
+- 前向观测使用 120 m 欧氏半径，后向和侧向分界处使用 50 m。前向范围内优先保留同车道距离最近前车，其余按距离选取。周车最多 30 辆，按原空间槽序排列。Actor 延迟包与 live Critic 共用筛选规则，延迟、观测形状及归一化沿用 c44569。
+- 速度奖励 $0.01\min(v/30,1)$。受阻预测从当前车速以 1.5 m/s² 加速至路段限速与 30 m/s 的较小值，前车保持速度，最多 5 s。邻道安全预测 4 s。连续三个横向到期帧确认窗口，按原规则错过时每窗扣 1.0 一次。前向、后向、换道风险峰值增量的权重分别为 −0.2、−0.2、−1。
+- SAC 默认 γ=0.99、τ=0.005、batch 512、均匀 Replay 1M、学习率 3×10⁻⁵、初始温度各 0.01，前 100 步使用 warmup。SUMO 使用 1.18.0，Ego 的 SpeedMode=32、LaneChangeMode=0。
+
+| 环节 | C-full | C-Hybrid |
+|---|---|---|
+| 共享特征 | DAROM-GRU，Actor 139 维输入 | 同一编码器 |
+| 横向头 | 160→160 的 MLP 输出连续高斯参数，tanh 后映射 First-Legal | 160→160 的 MLP 输出左、保持、右 logits，在合法集合上归一化 |
+| 纵向条件 | 五维控制状态、有效位 $m$、映射意图 $my/5$ | 五维控制状态、有效位 $m$、类别方向 $md$，$d\in\{+1,0,-1\}$ |
+| 纵向头 | 归一化坐标下的 tanh 高斯，输出范围 ±5 m/s² | 同一纵向头 |
+| live Twin-Q | 实时状态 98 维 + 两维命令，两套 100→256→256→1 | 同一输入形状，第二列归一化后为 +1、0、−1 |
+| 动作时钟 | 纵向 0.1 s、横向 0.5 s，R1 请求 4 s | 同一时钟和执行器 |
+| Replay | 保存映射后的连续横向命令 | 保存横向命令 +5、0、−5，另存到期标记、当前与后继边界及事实事件标记 |
+
+横向到期时，拓扑许可、控制器允许的路段和物理映射共同决定可采样方向。R1 在物理映射不明时拒绝新方向，因此该帧只保留保持。TTC、间距与候选资格属于奖励和诊断。合法的重复意图仍进入原执行器，由 R1 处理同向运动去重、存活请求去重及允许的覆盖。非到期帧 Replay 的横向值为 0，表示本步无新意图，已有请求依原协议继续。纵向头在非到期或仅保持合法时读同一组控制状态，此时 $m=0$，当前意图通道为 0。到期且 $K>1$ 时 $m=1$。warmup 的纵向命令沿用均匀分布，横向从当时合法集合均匀抽取。确定性评估取概率最大方向，保持并列最高时优先保持。
+
+### SAC 更新与梯度
+
+令 $\mathcal D_i$ 为第 $i$ 帧的合法集合，$K_i=|\mathcal D_i|$。对每个 $d\in\mathcal D_i$ 独立重参数化采样 $a_{id}=5\tanh(\mu_{id}+\sigma_{id}\epsilon_{id})$。定义 $p_{id}=\pi_{\rm lat}(d|o_i)$，$\ell_{id}=\log\pi_{\rm lon}(a_{id}|o_i,d)$。$\ell$ 使用与 C-full 一致、包含 tanh Jacobian 的归一化加速度密度。非到期和单合法动作帧只有一项，$p=1$，$\log p=0$，仅计算一次纵向高斯和联合 Q。
+
+C-full 用连续采样和映射后的联合密度 $\ell_{\rm joint}=\ell_{\rm lon}+m\ell_{\rm lat}$。Actor 损失为 $\operatorname{mean}[\alpha\ell_{\rm joint}-\min_j Q_j]$。Bellman 目标为 $r+\gamma(1-t)[\min_j\bar Q_j-\alpha\ell'_{\rm joint}]$。温度目标熵为 $-1-m$，损失为 $-\log\alpha\ \operatorname{mean}[\operatorname{sg}(\ell_{\rm joint}-1-m)]$。横向梯度经过联合 Q 的横向输入，也通过映射横向量对纵向均值、标准差及密度的条件化路径传播。
+
+C-Hybrid 在每条后继上取每个方向自己的 Twin-Q 最小值，然后对方向求和。$t$ 表示真实终止，预算截断保留有效后继并 bootstrap。
+
+$$
+y_i=r_i+\gamma(1-t_i)
+\sum_{d\in\mathcal D_i'} p_{id}'\big[
+\min_{j=1,2}\bar Q_j(s'_i,a'_{id},d)-\alpha_{\rm lon}\ell'_{id}-\alpha_{\rm lat}\log p'_{id}
+\big].
+$$
+
+在线 Critic 使用 Replay 实际送给执行器的命令，最小化 $\sum_{j=1,2}\operatorname{mean}_i[(Q_j(s_i,a_i^{\rm replay},d_i^{\rm replay})-y_i)^2]$。目标网络在 Critic 更新后做 Polyak 更新 $\bar Q_j\leftarrow (1-\tau)\bar Q_j+\tau Q_j$。
+
+记 $u_{id}=\alpha_{\rm lon}\ell_{id}-\min_j Q_j(s_i,a_{id},d)$，$\operatorname{sg}$ 表示停止梯度，$B$ 为批大小，$N_{\rm lat}=\sum_i m_i$。两个 Actor 损失相加后更新。
+
+$$
+L_{\rm lon}=\frac{1}{B}\sum_i\sum_{d\in\mathcal D_i}\operatorname{sg}(p_{id})u_{id},
+\qquad
+L_{\rm lat}=\frac{1}{N_{\rm lat}}\sum_{i:m_i=1}\sum_{d\in\mathcal D_i}
+p_{id}[\operatorname{sg}(u_{id})+\alpha_{\rm lat}\log p_{id}].
+$$
+
+纵向梯度通过重参数化、密度和冻结 Q 的加速度输入返回纵向头与共享编码器。横向梯度经合法方向的概率与熵返回 logits 和共享编码器，条件纵向的价值差异作为各方向的权重。固定类别、执行器和 SUMO 在自动微分图外。$N_{\rm lat}=0$ 时仅使用纵向损失。
+
+$$
+L_{\beta_{\rm lon}}=-\beta_{\rm lon}\ \operatorname{mean}_i
+\operatorname{sg}\Big(\sum_{d\in\mathcal D_i}p_{id}\ell_{id}-1\Big),
+\quad
+L_{\beta_{\rm lat}}=-\beta_{\rm lat}\ \operatorname{mean}_{i:m_i=1}
+\operatorname{sg}\Big(\sum_{d\in\mathcal D_i}p_{id}\log p_{id}+0.7\ln K_i\Big),
+\quad \alpha_j=\exp(\beta_j).
+$$
+
+横向熵低于目标时，当前梯度推动提高 $\alpha_{\rm lat}$，熵高于目标时推动降低。$N_{\rm lat}=0$ 时跳过横向 Adam 更新。Checkpoint 同时保存两路温度与 Adam 状态，完整恢复要求相同的动作版本、源码契约及真实回合边界。
+
+### 诊断
+
+- `steps.jsonl` 在横向到期帧记录行为概率、合法方向、候选窗口键、请求处置和物理事件。区分 warmup 均匀概率与 Actor 概率。
+- `updates.jsonl` 记录两路熵、目标、温度、Actor 和温度损失，以及到期帧数与 $K>1$ 样本数。每批记录首个有效横向样本，有合法候选时再记录首个候选样本。每个例子含 Replay 槽位、全局转移编号、行为命令与所有合法方向的概率、采样加速度及 Twin-Q。逐方向 Q 差可结合多次采样或多条可比状态解读。
+- `episodes.jsonl` 按 warmup 和策略分别记录有候选的到期帧数与候选方向总概率均值。匹配方向意图、实际提交和按请求 ID 关联的物理完成分别计数。奖励窗口记录达到三帧门槛、原规则下响应或已有请求、以及错过次数。Replay 分布按左、保持、右、非到期统计当前占用转移及其中的事件行。完成归到实际观察到完成的转移，来源方向可通过逐步日志的请求 ID 关联。
+- 确认有效次数由 `src.j2_effectiveness_evaluate --counterfactual` 的严格配对证据填写，同时保留物理完成数和可判定数。没有可判定配对时，确认有效为 `null`。

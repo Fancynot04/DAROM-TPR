@@ -12,6 +12,7 @@ import torch
 from traci.exceptions import TraCIException
 
 from src.agents.j2_darom_encoder import J2AsyncDAROMEncoder
+from src.agents.j2_policy import J2TwinQ
 from src.agents.masac import GaussianActor
 from src.envs.j2_common import FROZEN, J2CommonEnv
 from src.envs.j2_observation import (
@@ -155,3 +156,95 @@ def test_checkpoint_layout_rejects_same_size_legacy_and_wrong_schema():
             encoder.load_state_dict(state)
     with pytest.raises(ValueError, match="version and layout"):
         torch.nn.Sequential(encoder).load_state_dict({}, strict=False)
+
+
+def traffic_sample(positions, forward_radius=None, *, lanes=None, priority=False):
+    from src.envs.observation import build_observation
+
+    vehicle = SimpleNamespace(
+        getIDList=lambda: tuple(positions),
+        getPosition=positions.__getitem__,
+        getSpeed=lambda _: 20.,
+        getAngle=lambda _: 90.,
+        getDistance=lambda _: 100.,
+        getLaneIndex=lambda _: 0,
+        getLaneID=lambda v: (lanes or {}).get(v, "E76_1"),
+    )
+    conn = SimpleNamespace(vehicle=vehicle, simulation=SimpleNamespace(getTime=lambda: 10.))
+    return build_observation(conn, "ego", forward_radius=forward_radius, prioritize_own_lane_leader=priority)
+
+
+def test_forward_range_is_directional_on_each_lane():
+    positions = {
+        "ego": (0., 0.), "left": (76., 3.2), "current": (80., 0.), "right": (75., -3.2),
+        "too_far": (81., 0.), "close_rear": (-49., 3.2), "far_rear": (-51., 0.),
+        "outside_diagonal": (80., 3.2),
+    }
+    legacy = traffic_sample(positions)
+    wide = traffic_sample(positions, 80.)
+    assert {tuple(p) for p in legacy.snapshot.positions[legacy.snapshot.valid]} == {positions["close_rear"]}
+    assert {tuple(p) for p in wide.snapshot.positions[wide.snapshot.valid]} == {
+        positions[v] for v in ("left", "current", "right", "close_rear")
+    }
+    assert wide.observation.shape == (31, 3)
+
+
+def test_distance_caps_slots_before_spatial_sort():
+    positions = {"ego": (0., 0.), **{str(i): (float(i), 0.) for i in range(1, 31)},
+                 "near_rear": (-1., 3.2), "far_left": (60., 3.2), "far_right": (70., -3.2)}
+    narrow = traffic_sample(positions)
+    wide = traffic_sample(positions, 80.)
+    assert wide.snapshot.valid.sum() == 30
+    np.testing.assert_array_equal(wide.observation, narrow.observation)
+
+
+def test_longitudinal_normalization_does_not_clip_extended_range():
+    actor = J2AsyncDAROMEncoder()
+    critic = J2TwinQ()
+    input_values = []
+    def collect(_, args):
+        input_values.append(args[0])
+    actor_hook = actor.obs_encoder[0].register_forward_pre_hook(collect)
+    critic_hook = critic.q1[0].register_forward_pre_hook(collect)
+    obs = torch.zeros(139)
+    obs[3], obs[6], obs[9] = 80., 100., 120.
+    try:
+        actor(obs)
+        critic(obs[:98].unsqueeze(0), torch.zeros(1, 2))
+    finally:
+        actor_hook.remove()
+        critic_hook.remove()
+    assert len(input_values) == 2
+    for values in input_values:
+        torch.testing.assert_close(values[0, [3, 6, 9]], torch.tensor([1.6, 2., 2.4]))
+
+
+def selected_positions(sample):
+    return [tuple(p) for p in sample.snapshot.positions[sample.snapshot.valid]]
+
+
+def test_own_lane_leader_priority_reserves_one_slot_only():
+    positions = {
+        "ego": (0., 0.),
+        **{str(i): (float(i), 3.2) for i in range(1, 30)},
+        "rear": (-45., 0.), "leader": (90., 0.), "other_leader": (105., 0.),
+    }
+    lanes = dict.fromkeys(("ego", "leader", "other_leader", "rear"), "E76_0")
+    plain = selected_positions(traffic_sample(positions, 120., lanes=lanes))
+    priority = selected_positions(traffic_sample(positions, 120., lanes=lanes, priority=True))
+    assert len(plain) == len(priority) == len(set(priority)) == 30
+    assert set(priority) - set(plain) == {positions["leader"]}
+    assert set(plain) - set(priority) == {positions["rear"]}
+    assert priority[0] == positions["leader"]  # Existing lateral/longitudinal slot order.
+    assert priority[1:] == plain[1:]
+
+
+def test_priority_without_in_range_own_lane_leader_keeps_distance_selection():
+    positions = {"ego": (0., 0.), "out_of_range": (121., 0.), "rear": (-49., 0.),
+                 "too_far_rear": (-51., 0.), "left": (110., 3.2), "right": (119., -3.2)}
+    lanes = dict.fromkeys(("ego", "out_of_range", "rear", "too_far_rear"), "E76_0")
+    actual = traffic_sample(positions, 120., lanes=lanes, priority=True)
+    expected = traffic_sample(positions, 120., lanes=lanes)
+    np.testing.assert_array_equal(actual.observation, expected.observation)
+    assert set(selected_positions(actual)) == {positions[k] for k in ("rear", "left", "right")}
+    np.testing.assert_array_equal(actual.observation[4:], np.zeros((27, 3)))

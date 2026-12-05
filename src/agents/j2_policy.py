@@ -15,7 +15,12 @@ from src.envs.j2_observation import (
 
 ACTION_SCALE = 5.0
 CRITIC_STATE_DIMS = {"live": CRITIC_DIM, "actor_only": ACTOR_DIM, "live_actor": CRITIC_DIM + CONTROL_START - 3}
-CONDITIONAL_VARIANTS = ("C-context", "C-full")
+HYBRID_VARIANT = "C-Hybrid"
+HYBRID_ACTION_VERSION = "j2_categorical_legal_v1"
+# Category indices are ordered left, keep, right. Commands use executor coordinates.
+LATERAL_LABELS = ("left", "keep", "right")
+LATERAL_ACTIONS = (ACTION_SCALE, 0., -ACTION_SCALE)
+CONDITIONAL_VARIANTS = ("C-context", "C-full", HYBRID_VARIANT)
 CONDITION_DIM = ACTOR_DIM - CONTROL_START + 2
 POLICY_WIDTHS = {"A": 256, "B": 160, **dict.fromkeys(CONDITIONAL_VARIANTS, 160)}
 
@@ -28,7 +33,7 @@ def map_lateral(proposal, log_prob, active, bounds):
 
 
 def lateral_condition(observation, active, mapped, variant):
-    current = mapped / ACTION_SCALE if variant == "C-full" else torch.zeros_like(mapped)
+    current = mapped / ACTION_SCALE if variant in ("C-full", HYBRID_VARIANT) else torch.zeros_like(mapped)
     return torch.cat((observation[:, CONTROL_START:].detach(), active[:, None],
                       torch.where(active, current, 0.)[:, None]), dim=1)
 
@@ -43,6 +48,7 @@ class PolicySample:
     raw_action: torch.Tensor
     action: torch.Tensor
     log_prob_by_dim: torch.Tensor
+    lateral_probabilities: torch.Tensor | None = None
 
     @property
     def log_prob(self):
@@ -70,6 +76,40 @@ class GaussianHead(nn.Module):
         return float(torch.stack(terms).sum().sqrt()) if terms else 0.0
 
 
+def categorical_mask(due, bounds):
+    return torch.stack((due & (bounds[:, 1] == ACTION_SCALE), torch.ones_like(due),
+                        due & (bounds[:, 0] == -ACTION_SCALE)), dim=1)
+
+
+class CategoricalHead(nn.Module):
+    def __init__(self, mlp, width):
+        super().__init__()
+        self.mlp = mlp
+        self.logits = nn.Linear(width, len(LATERAL_LABELS))
+
+    def forward(self, features):
+        return self.logits(self.mlp(features))
+
+
+@dataclass(frozen=True)
+class HybridBranches:
+    rows: torch.Tensor
+    categories: torch.Tensor
+    active: torch.Tensor
+    legal_count: torch.Tensor
+    action: torch.Tensor
+    lon_log_prob: torch.Tensor
+    lat_log_prob: torch.Tensor
+
+    @property
+    def probability(self):
+        return self.lat_log_prob.exp()
+
+    def per_state_sum(self, values):
+        by_direction = values.new_zeros((len(self.active), len(LATERAL_LABELS)))
+        return by_direction.index_put((self.rows, self.categories), values).sum(dim=1)
+
+
 class J2Actor(nn.Module):
     def __init__(self, variant):
         super().__init__()
@@ -93,8 +133,62 @@ class J2Actor(nn.Module):
                 wider.weight[:, first.in_features:].zero_()
                 wider.bias.copy_(first.bias)
             self.longitudinal.mlp[0] = wider
+        if variant == HYBRID_VARIANT:
+            # Match C-full's initial encoder, longitudinal head and subsequent Twin-Q RNG.
+            with torch.random.fork_rng(devices=[]):
+                self.lateral = CategoricalHead(self.lateral.mlp, width)
+
+    def _hybrid_policy(self, observation, due, bounds):
+        legal = categorical_mask(due, bounds)
+        count = legal.sum(dim=1)
+        active = count > 1
+        features = self.encoder(observation)
+        rows = active.nonzero(as_tuple=True)[0]
+        logp = features.new_zeros(legal.shape)
+        if rows.numel():
+            logits = self.lateral(features[rows]).masked_fill(~legal[rows], -torch.inf)
+            logp = logp.index_copy(0, rows, logits.log_softmax(dim=1))
+        return features, legal, count, active, logp.masked_fill(~legal, -torch.inf)
+
+    def _hybrid_longitudinal(self, obs, features, active, categories, deterministic):
+        mapped = features.new_tensor(LATERAL_ACTIONS)[categories]
+        condition = lateral_condition(obs, active, mapped, HYBRID_VARIANT)
+        lon, logp = self.longitudinal(torch.cat((features, condition), dim=1), deterministic)
+        return torch.stack((lon[:, 0], mapped), dim=1), logp[:, 0]
+
+    def hybrid_branches(self, observation, due, bounds):
+        features, legal, count, active, logp = self._hybrid_policy(observation, due, bounds)
+        rows, categories = legal.nonzero(as_tuple=True)
+        action, lon_logp = self._hybrid_longitudinal(observation[rows], features[rows], active[rows],
+                                                    categories, False)
+        return HybridBranches(rows, categories, active, count, action, lon_logp, logp[rows, categories])
+
+    def _hybrid_sample(self, observation, due, bounds, deterministic, forced_mapped):
+        features, legal, _, active, logp = self._hybrid_policy(observation, due, bounds)
+        categories = torch.ones_like(active, dtype=torch.long)
+        if forced_mapped is not None:
+            matches = forced_mapped[:, None] == features.new_tensor(LATERAL_ACTIONS)
+            if not deterministic or not (matches & legal).any(dim=1).all():
+                raise ValueError("Invalid fixed categorical lateral intervention")
+            categories = matches.long().argmax(dim=1)
+        else:
+            rows = active.nonzero(as_tuple=True)[0]
+            if rows.numel():
+                if deterministic:
+                    best = logp[rows].argmax(dim=1)
+                    best = torch.where(logp[rows, 1] == logp[rows, best], 1, best)
+                else:
+                    best = torch.distributions.Categorical(logits=logp[rows]).sample()
+                categories[rows] = best
+        action, lon_logp = self._hybrid_longitudinal(observation, features, active, categories, deterministic)
+        if forced_mapped is not None:
+            return action
+        lat_logp = logp.gather(1, categories[:, None])[:, 0]
+        return PolicySample(action, action, torch.stack((lon_logp, lat_logp), dim=1), logp.exp())
 
     def conditional_sample(self, observation, due, bounds, *, deterministic=False, forced_mapped=None):
+        if self.variant == HYBRID_VARIANT:
+            return self._hybrid_sample(observation, due, bounds, deterministic, forced_mapped)
         active = due & (bounds[:, 1] > bounds[:, 0])
         features = self.encoder(observation)
         indices = active.nonzero(as_tuple=True)[0]
@@ -145,15 +239,22 @@ class J2Actor(nn.Module):
     def output_grad_norms(self):
         if self.variant == "A":
             return self.shared.output_grad_norm(0), self.shared.output_grad_norm(1)
+        if self.variant == HYBRID_VARIANT:
+            gradients = [p.grad.square().sum() for p in self.lateral.logits.parameters() if p.grad is not None]
+            lateral = float(torch.stack(gradients).sum().sqrt()) if gradients else 0.
+            return self.longitudinal.output_grad_norm(0), lateral
         return self.longitudinal.output_grad_norm(0), self.lateral.output_grad_norm(0)
 
     def parameter_counts(self):
         heads = (self.shared,) if self.variant == "A" else (self.longitudinal, self.lateral)
+        gaussian = heads[:1] if self.variant == HYBRID_VARIANT else heads
         return {
             "encoder": sum(p.numel() for p in self.encoder.parameters()),
             "policy_mlp": sum(p.numel() for head in heads for p in head.mlp.parameters()),
-            "gaussian_outputs": sum(p.numel() for head in heads for layer in (head.mean, head.log_std)
+            "gaussian_outputs": sum(p.numel() for head in gaussian for layer in (head.mean, head.log_std)
                                     for p in layer.parameters()),
+            **({"categorical_outputs": sum(p.numel() for p in self.lateral.logits.parameters())}
+               if self.variant == HYBRID_VARIANT else {}),
             "actor_total": sum(p.numel() for p in self.parameters()),
         }
 

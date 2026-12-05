@@ -12,7 +12,10 @@ from time import perf_counter
 import numpy as np
 import torch
 
-from src.agents.j2_policy import ACTION_SCALE, CONDITIONAL_VARIANTS, CRITIC_STATE_DIMS, POLICY_WIDTHS, J2Actor
+from src.agents.j2_policy import (
+    ACTION_SCALE, CONDITIONAL_VARIANTS, CRITIC_STATE_DIMS, HYBRID_ACTION_VERSION, HYBRID_VARIANT,
+    LATERAL_ACTIONS, LATERAL_LABELS, POLICY_WIDTHS, J2Actor,
+)
 from src.agents.j2_replay import J2Replay
 from src.agents.j2_sac import J2SAC, J2SACConfig
 from src.envs.control import parse_action
@@ -29,7 +32,8 @@ from src.j2_first_legal import ACTION_VERSION as LEGAL_ACTION_VERSION, FirstLega
 from src.j2_historical_reward import (
     HISTORICAL_REWARD_PARAMETERS, HISTORICAL_REWARD_VERSION, J2HistoricalRewardEnv,
 )
-from src.j2_c_rewards import ENVIRONMENTS as C_ENVIRONMENTS, PARAMETERS as C_REWARDS
+from src.j2_c_rewards import OPPORTUNITY, PREDICTED_OPPORTUNITY, ENVIRONMENTS as C_ENVIRONMENTS, PARAMETERS as C_REWARDS
+from src.j2_hybrid import HybridCollector, HybridEnv, HybridFrame, HybridReplay
 from src.j2_implicit_reward import IMPLICIT_REWARD_PARAMETERS, IMPLICIT_REWARD_VERSION, J2ImplicitRewardEnv
 from src.j2_nonlinear_reward import (
     NONLINEAR_REWARD_PARAMETERS, NONLINEAR_REWARD_VERSION, J2NonlinearRewardEnv,
@@ -86,7 +90,11 @@ def policy_action(actor, frame, device, *, deterministic, forced_mapped=None):
         active = frame.lateral_mask and frame.bounds[1] > frame.bounds[0]
         frame.mapping_log.update(before=float(sample.raw_action[0, 1]), after=float(action[1]), bounds=frame.bounds,
                                  context=frame.observation.actor[CONTROL_START:].tolist(), active=bool(active),
-                                 current_channel=float(action[1] / ACTION_SCALE) if actor.variant == "C-full" else 0.)
+                                 current_channel=float(action[1] / ACTION_SCALE)
+                                 if actor.variant in ("C-full", HYBRID_VARIANT) else 0.)
+        if actor.variant == HYBRID_VARIANT and frame.lateral_mask:
+            frame.mapping_log.update(probabilities=dict(zip(LATERAL_LABELS, sample.lateral_probabilities[0].tolist())),
+                                     probability_source="policy")
         return action
     action = actor(observation, mask, deterministic=deterministic).raw_action[0].cpu().numpy()
     return map_proposal(frame, action) if isinstance(frame, LegalFrame) else action
@@ -95,6 +103,15 @@ def policy_action(actor, frame, device, *, deterministic, forced_mapped=None):
 def warmup_action(rng, frame):
     action = np.zeros(2, dtype=np.float32)
     action[0] = rng.uniform(-ACTION_SCALE, ACTION_SCALE)
+    if isinstance(frame, HybridFrame):
+        legal = np.flatnonzero(frame.legal_intents)
+        action[1] = LATERAL_ACTIONS[rng.choice(legal)] if len(legal) > 1 else 0.
+        if frame.lateral_mask:
+            frame.mapping_log.update(before=float(action[1]), after=float(action[1]), bounds=frame.bounds,
+                                     probabilities={label: (1. / len(legal) if allowed else 0.)
+                                                    for label, allowed in zip(LATERAL_LABELS, frame.legal_intents)},
+                                     probability_source="warmup")
+        return action
     if frame.lateral_mask:
         action[1] = rng.uniform(-ACTION_SCALE, ACTION_SCALE)
     return map_proposal(frame, action) if isinstance(frame, LegalFrame) else action
@@ -112,11 +129,41 @@ class EpisodeLog:
         self.legal_before = []
         self.pre_step_terminal = 0
         self.stopped_steps = self.low_speed_steps = self.low_speed_run = self.longest_low_speed_run = 0
+        self.opportunities = Counter()
+        self.opportunity_requests = set()
+
+    def _record_opportunities(self, step, frame):
+        candidates = step.info.get("opportunity_candidates", ())
+        if candidates:
+            directions = {"left" if target > source else "right" for _, source, target, _ in candidates}
+            source = frame.mapping_log["probability_source"]
+            probability = sum(frame.mapping_log["probabilities"][direction] for direction in directions)
+            self.opportunities[f"{source}_candidate_frames"] += 1
+            self.opportunities[f"{source}_probability_sum"] += probability
+            intent = step.info["lateral_control_intent"]
+            if intent["actor_direction"] and ("left" if intent["actor_direction"] > 0 else "right") in directions:
+                self.opportunities["matching_intent_frames"] += 1
+                if intent["request_id"] is not None:
+                    self.opportunity_requests.add(intent["request_id"])
+                    self.opportunities["matching_submissions"] += 1
+        for event in step.info["lateral_control_events"]:
+            if event["event"] == "completed" and event["request_id"] in self.opportunity_requests:
+                self.opportunities["linked_physical_completions"] += 1
+
+    def _opportunity_summary(self):
+        counts = self.opportunities
+        return {key: counts[key] for key in ("matching_intent_frames", "matching_submissions",
+                                              "linked_physical_completions")} | {
+            source: dict(candidate_frames=n, mean_matching_probability=counts[f"{source}_probability_sum"] / n if n else None)
+            for source in ("policy", "warmup") for n in (counts[f"{source}_candidate_frames"],)
+        }
 
     def record(self, step, frame, episode, global_step):
         self.reward += step.reward
         self.reason = step.info["terminal_reason"]
         self.counts.update(f"physical_{event['event']}" for event in step.info["lateral_control_events"])
+        if isinstance(frame, HybridFrame):
+            self._record_opportunities(step, frame)
         intent = step.info["lateral_control_intent"]
         if step.advanced:
             self.steps += 1
@@ -158,6 +205,9 @@ class EpisodeLog:
                    if "implicit_reward_state" in step.info else {}),
                 "intent": intent, "control": step.info["evaluation_metrics"],
                 **({"reward_events": step.info["reward_events"]} if "reward_events" in step.info else {}),
+                **({"opportunity_candidates": step.info.get("opportunity_candidates", []),
+                    "legal_intents": dict(zip(LATERAL_LABELS, frame.legal_intents))}
+                   if isinstance(frame, HybridFrame) and step.advanced and frame.lateral_mask else {}),
                 **({"stalled": step.info["stalled_shadow"]} if "stalled_shadow" in step.info else {}),
                 "events": step.info["lateral_control_events"], "reward_components": step.info["reward_components"]}
 
@@ -174,6 +224,10 @@ class EpisodeLog:
                 "mean_speed_mps": self.speed_sum / self.steps, "counts": dict(self.counts),
                 "stopped_time_s": self.stopped_steps * .1, "low_speed_time_s": self.low_speed_steps * .1,
                 "longest_low_speed_s": self.longest_low_speed_run * .1,
+                **({"opportunity_utilization": self._opportunity_summary(),
+                    "strict_effectiveness": {"confirmed": None, "evaluable": 0,
+                                             "status": "requires_paired_evaluation"}}
+                   if isinstance(env, HybridEnv) else {}),
                 **({"legal_mapping": {
                     "before_mean": float(np.mean(self.legal_before)), "before_std": float(np.std(self.legal_before)),
                     **{stage + "_illegal_per_nonzero": (
@@ -195,6 +249,8 @@ def _make_env(args, *, driving_evaluation=None, allow_sumo_seed_override=False):
         driving_evaluation = DrivingEvaluation(args.output / "driving", *driving)
     if parameters is not None:
         env_type = J2R0Env
+    elif getattr(args, "hybrid", False):
+        env_type = HybridEnv
     elif getattr(args, "reward_version", None) in C_REWARDS:
         env_type = C_ENVIRONMENTS[args.reward_version]
     elif getattr(args, "reward_version", None) == HISTORICAL_REWARD_VERSION:
@@ -215,11 +271,15 @@ def _make_env(args, *, driving_evaluation=None, allow_sumo_seed_override=False):
 
 def _resolve_reward(args, checkpoint=None):
     saved = checkpoint or {}
-    version = getattr(args, "reward_version", None) or saved.get("reward_version", REWARD_VERSION)
+    args.hybrid = saved.get("variant", getattr(args, "variant", None)) == HYBRID_VARIANT
+    default = PREDICTED_OPPORTUNITY if args.hybrid else REWARD_VERSION
+    version = getattr(args, "reward_version", None) or saved.get("reward_version", default)
     cost = getattr(args, "time_cost_per_second", None)
-    saved_legal = saved.get("action_version") == LEGAL_ACTION_VERSION
+    saved_legal = saved.get("action_version") in (LEGAL_ACTION_VERSION, HYBRID_ACTION_VERSION)
     if getattr(args, "legal_actions", None) is None:
-        args.legal_actions = saved_legal
+        args.legal_actions = args.hybrid or saved_legal
+    if args.hybrid and (version != PREDICTED_OPPORTUNITY or not args.legal_actions):
+        raise ValueError("C-Hybrid requires the frozen c44569 reward and First-Legal")
     if args.legal_actions and version not in (IMPLICIT_REWARD_VERSION, *C_REWARDS):
         raise ValueError("First-Legal requires the Original First implicit reward")
     if getattr(args, "resume", None) and args.legal_actions != saved_legal:
@@ -292,11 +352,12 @@ def _resolve_training(args, state):
     values.update({key: getattr(args, key) for key in values if getattr(args, key) is not None})
     allowed_gamma = (.99, .995) if getattr(args, "r0_parameters", None) is not None else (.99,)
     if getattr(args, "reward_version", None) in C_REWARDS:
-        if args.variant != "C-full" or args.critic_mode != "live":
-            raise ValueError("Paired reward experiments require C-full with the live Critic")
-        allowed_gamma = (.999,)
-        if values["gamma"] != .999:
-            raise ValueError("Paired reward experiments require gamma=0.999")
+        if args.variant not in ("C-full", HYBRID_VARIANT) or args.critic_mode != "live":
+            raise ValueError("C reward experiments require C-full or C-Hybrid with the live Critic")
+        required_gamma = .99 if args.reward_version in (OPPORTUNITY, PREDICTED_OPPORTUNITY) else .999
+        allowed_gamma = (required_gamma,)
+        if values["gamma"] != required_gamma:
+            raise ValueError(f"This C-full reward requires gamma={required_gamma}")
     if values["gamma"] not in allowed_gamma:
         raise ValueError("J2 legacy requires gamma=0.99; R0 also supports explicit gamma=0.995")
     return J2SACConfig(**values)
@@ -348,8 +409,11 @@ def _run_training(args, trainer, replay, env, collector, rng, progress, contract
             _append_json(checkpoint_log, load_evidence)
         while progress["steps"] < args.steps:
             frame = env.decision_frame()
-            raw = (warmup_action(rng, frame) if progress["warmup_steps"] < cfg.learning_starts
-                   else policy_action(trainer.actor, frame, args.device, deterministic=False))
+            if args.hybrid and env.has_pre_action_missed_exit():
+                raw = (0., 0.)
+            else:
+                raw = (warmup_action(rng, frame) if progress["warmup_steps"] < cfg.learning_starts
+                       else policy_action(trainer.actor, frame, args.device, deterministic=False))
             result = collector.step(frame, raw)
             progress["steps"] += result.advanced
             steps = progress["steps"]
@@ -378,6 +442,14 @@ def _run_training(args, trainer, replay, env, collector, rng, progress, contract
                     progress["updates"] += 1
                     row = {"update": progress["updates"], "transition": committed, "environment_steps": steps,
                            "replay_size": len(replay), "replay_lateral_fraction": replay.lateral_count / len(replay), **metrics}
+                    if args.hybrid:
+                        for key in ("conditional_action_q", "opportunity_action_q"):
+                            example = row.get(key)
+                            if example is not None:
+                                slot = int(indices[example["batch_row"]])
+                                age = (replay.position - 1 - slot) % replay.capacity
+                                example.update(replay_slot=slot, transition=committed - age,
+                                               behavior_action=replay.data["action"][slot].tolist())
                     if args.trace_resume:
                         row["replay_indices"] = indices.tolist()
                     _append_json(update_log, row)
@@ -400,6 +472,8 @@ def _run_training(args, trainer, replay, env, collector, rng, progress, contract
 
             if result.done or steps == args.steps:
                 summary = episode_log.summary(env, progress["episodes"] + 1, steps)
+                if args.hybrid:
+                    summary["replay_distribution"] = replay.distribution()
                 summary["traffic_seed"] = env.j2_world.seed
                 _append_json(episode_stream, summary)
             if result.done:
@@ -456,12 +530,13 @@ def train(args):
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
     trainer = J2SAC(args.variant, cfg, args.device, critic_mode=args.critic_mode)
-    if args.init_weights and (args.legal_actions or state.get("action_version") == LEGAL_ACTION_VERSION):
+    if args.init_weights and (args.legal_actions or state.get("action_version") in (LEGAL_ACTION_VERSION, HYBRID_ACTION_VERSION)):
         raise ValueError("First-Legal comparisons require fresh initialization and independent replay")
-    replay = (LegalReplay if args.legal_actions else J2Replay)(cfg.replay_capacity, args.seed)
+    replay_type = HybridReplay if args.hybrid else LegalReplay if args.legal_actions else J2Replay
+    replay = replay_type(cfg.replay_capacity, args.seed)
     args.output.mkdir(parents=True, exist_ok=False)
     env = _make_env(args, allow_sumo_seed_override=True)
-    collector = J2Collector(env)
+    collector = (HybridCollector if args.hybrid else J2Collector)(env)
     try:
         env.j2_world.runtime["max_active_steps"] = env.max_active_steps
         contract = training_contract(trainer, env, args.seed, args.checkpoint_every, args.device,
@@ -536,7 +611,7 @@ def evaluate(args):
     actor, progress = _policy_from_checkpoint(checkpoint, args.device, args.variant)
     args.output.mkdir(parents=True, exist_ok=False)
     env = _make_env(args)
-    collector = J2Collector(env)
+    collector = (HybridCollector if args.hybrid else J2Collector)(env)
     episode = EpisodeLog()
     steps = 0
     try:

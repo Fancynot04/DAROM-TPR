@@ -94,8 +94,11 @@ def build_observation(
     ego_id: str,
     radius: float = 50.0,
     num_entities: int = 31,
+    *,
+    forward_radius: float | None = None,
+    prioritize_own_lane_leader: bool = False,
 ) -> ObservationResult:
-    """生成与原 DAROM 一致的 31×3 基础观测。"""
+    """生成 31×3 基础观测，按车头方向为前半平面选择独立欧氏半径。"""
 
     if num_entities < 1:
         raise ValueError("num_entities must be positive")
@@ -120,6 +123,9 @@ def build_observation(
 
     # 2. 搜索周围车辆
     intruders = []
+    ego_lane = vehicle.getLaneID(ego_id) if prioritize_own_lane_leader else None
+    priority_leader = None
+    priority_distance = float("inf")
 
     closest_ahead = None
     closest_behind = None
@@ -138,7 +144,11 @@ def build_observation(
             + (veh_pos[1] - ego_pos[1]) ** 2
         )
 
-        if distance > radius:
+        dx = veh_pos[0] - ego_pos[0]
+        dy = veh_pos[1] - ego_pos[1]
+        longitudinal = dx * forward[0] + dy * forward[1]
+        limit = forward_radius if forward_radius is not None and longitudinal > 0 else radius
+        if distance > limit:
             continue
 
         veh_speed = vehicle.getSpeed(veh_id)
@@ -147,16 +157,17 @@ def build_observation(
             vehicle.getAngle(veh_id),
         )
 
-        dx = veh_pos[0] - ego_pos[0]
-        dy = veh_pos[1] - ego_pos[1]
-
         rel_state = [
-            dx * forward[0] + dy * forward[1],
+            longitudinal,
             dx * left[0] + dy * left[1],
             float(velocity @ forward) - ego_speed,
         ]
 
-        intruders.append((rel_state, veh_pos, velocity))
+        entry = (rel_state, veh_pos, velocity)
+        intruders.append(entry)
+        if (ego_lane is not None and longitudinal > 0 and distance < priority_distance
+                and vehicle.getLaneID(veh_id) == ego_lane):
+            priority_leader, priority_distance = entry, distance
 
         # 保留原来的最近前车、后车判断
         if rel_state[0] > 0 and abs(rel_state[1]) <= 1.6:
@@ -169,10 +180,10 @@ def build_observation(
                 min_behind_dist = abs(rel_state[0])
                 closest_behind = rel_state
 
-    # 3. 先选最近的 30 辆，再进行空间排序
+    # 保留优先前车，其余按距离采样，再按原空间顺序入槽。
     intruders = sorted(
         intruders,
-        key=lambda x: x[0][0] ** 2 + x[0][1] ** 2,
+        key=lambda x: (x is not priority_leader, x[0][0] ** 2 + x[0][1] ** 2),
     )[:num_entities - 1]
 
     intruders = sorted(
