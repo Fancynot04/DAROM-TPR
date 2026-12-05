@@ -105,11 +105,11 @@ class NativeHybridEnv(HybridDomain, COriginalEnv):
 
     def step(self, actions):
         self.reward_tracker.last_diagnostics = None
-        result = super().step(actions)
+        observations, rewards, terminated, truncated, infos = super().step(actions)
         diagnostics = self.reward_tracker.last_diagnostics
         if diagnostics is not None:
-            result[3]["ego"]["native_reward_state"] = diagnostics
-        return result
+            infos["ego"]["native_reward_state"] = diagnostics
+        return observations, rewards, terminated, truncated, infos
 
 
 class NativeHybridReplay(HybridReplay):
