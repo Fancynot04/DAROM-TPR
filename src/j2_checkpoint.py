@@ -25,7 +25,8 @@ from src.j2_critic_compat import (
     CONDITIONAL_ENTRY_HASHES, CRITIC_MODE_ENTRY_HASHES, FORWARD_OBSERVATION_ENTRY_HASHES, HYBRID_ENTRY_HASHES,
     OPPORTUNITY_ENTRY_HASHES, PRE_CONDITIONAL_LEGAL_HASH, PREDICTION_ENTRY_HASHES,
     PRE_FORWARD_OBSERVATION_ENTRY_HASHES, PRE_OPPORTUNITY_ENTRY_HASHES,
-    NATIVE_ENTRY_HASHES, PRE_NATIVE_ENTRY_HASHES, PRE_HYBRID_ENTRY_HASHES, PRE_PRIORITY_ENTRY_HASHES, PRIORITY_ENTRY_HASHES,
+    NATIVE_ENTRY_HASHES, NATIVE_V1_REWARD_ENTRY_HASHES, NATIVE_V2_REWARD_ENTRY_HASHES,
+    PRE_NATIVE_ENTRY_HASHES, PRE_HYBRID_ENTRY_HASHES, PRE_PRIORITY_ENTRY_HASHES, PRIORITY_ENTRY_HASHES,
     PRE_REWARD_PAIR_HASHES, REWARD_PAIR_ENTRY_HASHES,
 )
 from src.j2_first_legal import ACTION_VERSION as LEGAL_ACTION_VERSION, PRE_LEGAL_HASHES, REVIEWED_ENTRY_HASHES
@@ -33,7 +34,7 @@ from src.j2_historical_reward import HISTORICAL_ENTRY_HASHES, HISTORICAL_REWARD_
 from src.j2_implicit_reward import IMPLICIT_REWARD_VERSION
 from src.j2_nonlinear_reward import NONLINEAR_COMPATIBLE_HASHES, NONLINEAR_REWARD_VERSION
 from src.j2_r0 import LEGACY_ENTRY_PREDECESSORS, POST_R0_ENTRY_HASHES, R0_VERSION
-from src.j2_native_rewards import VERSION as NATIVE_REWARD
+from src.j2_native_rewards import SETTINGS_BY_VERSION as NATIVE_REWARDS, LEGACY_VERSION as NATIVE_LEGACY_REWARD
 from src.j2_speed_stalled import SPEED_STALLED_ENTRY_HASHES, SPEED_STALLED_VERSION
 
 
@@ -122,7 +123,7 @@ def training_contract(trainer, env, seed, checkpoint_every, device, *, replay_fi
         reward_source = "j2_c_rewards.py"
         for name in ("j2_historical_reward.py", "j2_implicit_reward.py", "j2_nonlinear_reward.py"):
             hashes[f"src/{name}"] = sha256(Path(__file__).with_name(name))
-    if reward_version == NATIVE_REWARD:
+    if reward_version in NATIVE_REWARDS:
         reward_source = "j2_native_rewards.py"
         for name in ("j2_native_hybrid.py", "j2_c_rewards.py", "j2_implicit_reward.py", "j2_historical_reward.py"):
             hashes[f"src/{name}"] = sha256(Path(__file__).with_name(name))
@@ -217,7 +218,14 @@ def validate_resume(state, contract):
     missing = sorted(key for key, value in contract.items() if saved_contract.get(key) != value)
     version = contract["reward_version"]
     hashes = contract.get("source_hashes", {})
-    if ("source_hashes" in missing and version != NATIVE_REWARD and state.get("reward_version") == version
+    if ("source_hashes" in missing and (version == NATIVE_LEGACY_REWARD or version not in NATIVE_REWARDS)
+            and state.get("reward_version") == version and all(
+                hashes[key] == digest for key, digest in NATIVE_V2_REWARD_ENTRY_HASHES.items() if key in hashes
+            )):
+        hashes = {**hashes, **{key: digest for key, digest in NATIVE_V1_REWARD_ENTRY_HASHES.items() if key in hashes}}
+        if saved_contract.get("source_hashes") == hashes:
+            missing.remove("source_hashes")
+    if ("source_hashes" in missing and version not in NATIVE_REWARDS and state.get("reward_version") == version
             and all(hashes[key] == digest for key, digest in NATIVE_ENTRY_HASHES.items() if key in hashes)):
         hashes = {**hashes, **{key: digest for key, digest in PRE_NATIVE_ENTRY_HASHES.items() if key in hashes}}
         if saved_contract.get("source_hashes") == hashes:

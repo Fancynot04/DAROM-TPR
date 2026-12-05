@@ -13,21 +13,31 @@ from src.j2_c_rewards import COriginalEnv, OriginalPersonalRewards, PERSONAL, RE
 from src.j2_historical_reward import HISTORICAL_REWARD_PARAMETERS
 from src.j2_hybrid import HybridDomain, HybridReplay
 from src.j2_implicit_reward import SplitDistance
-from src.j2_native_rewards import SETTINGS, VERSION, score
+from src.j2_native_rewards import SETTINGS_BY_VERSION, VERSION, score
 
 
-PARAMETERS = {"native": asdict(SETTINGS), "stalled": HISTORICAL_REWARD_PARAMETERS["stalled"],
-              "lane_change_accounting": "historical_pending_change_peak"}
+def _parameters(settings):
+    native = asdict(settings)
+    if settings.efficiency_start_m is None:
+        # Match the versioned v1 metadata exactly.
+        del native["efficiency_start_m"], native["route_start_offset_m"]
+    return {"native": native, "stalled": HISTORICAL_REWARD_PARAMETERS["stalled"],
+            "lane_change_accounting": "historical_pending_change_peak"}
+
+
+PARAMETERS_BY_VERSION = {version: _parameters(settings) for version, settings in SETTINGS_BY_VERSION.items()}
+PARAMETERS = PARAMETERS_BY_VERSION[VERSION]
 LAYOUT = native_layout()
 
 
 class NativeRewards(OriginalPersonalRewards):
-    def __init__(self, env):
+    def __init__(self, env, settings):
         super().__init__(replace(PERSONAL, following=False, rear_following=False, efficiency=False,
-                                 lane_change_weight=SETTINGS.legacy_maneuver_weight),
-                         replace(REWARD_PROTOCOL, efficiency_reference_speed_mps=SETTINGS.speed_scale_mps))
+                                 lane_change_weight=settings.legacy_maneuver_weight),
+                         replace(REWARD_PROTOCOL, efficiency_reference_speed_mps=settings.speed_scale_mps))
         self.components += ("speed_gain",)
         self.env = env
+        self.settings = settings
         self.last_diagnostics = None
 
     def reset(self, ego_ids):
@@ -37,7 +47,7 @@ class NativeRewards(OriginalPersonalRewards):
     def before_step(self, conn, ego_id, control, *, execution=None):
         # The snapshot was sampled before control, at the same simulator time.
         super().before_step(conn, ego_id, control, execution=execution)
-        values, self.last_diagnostics = score(self.env.native_scene)
+        values, self.last_diagnostics = score(self.env.native_scene, self.settings)
         self.samples[ego_id][0].update(values)
         self.following_risks[ego_id].update(following_reward=values["following"],
                                             rear_following_reward=values["rear_following"])
@@ -46,17 +56,18 @@ class NativeRewards(OriginalPersonalRewards):
 class NativeHybridEnv(HybridDomain, COriginalEnv):
     reward_version = VERSION
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, reward_version=VERSION, **kwargs):
         super().__init__(*args, **kwargs)
         self.observation_version = OBS_VERSION
         self.delay_buffer.observation_shape = (LAYOUT.traffic,)
         self.action_history.observation_shape = (LAYOUT.traffic,)
-        self.reward_tracker = NativeRewards(self)
-        self.reward_parameters = PARAMETERS
+        self.reward_version = reward_version
+        self.reward_tracker = NativeRewards(self, SETTINGS_BY_VERSION[reward_version])
+        self.reward_parameters = PARAMETERS_BY_VERSION[reward_version]
         self.native_scene = None
         self.native_context = None
         self.j2_world.runtime.update(
-            reward_version=VERSION, reward_parameters=PARAMETERS, observation_version=OBS_VERSION,
+            reward_version=self.reward_version, reward_parameters=self.reward_parameters, observation_version=OBS_VERSION,
             observation_schema=LAYOUT.schema(), actor_observation_dim=LAYOUT.actor_dim,
             critic_observation_dim=LAYOUT.critic_dim,
             neighbor_observation=dict(forward_radius_m=FORWARD_RANGE_M, rear_radius_m=REAR_RANGE_M,

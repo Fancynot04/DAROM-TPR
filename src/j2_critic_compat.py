@@ -117,3 +117,18 @@ NATIVE_ENTRY_HASHES = {
     "src/j2_hybrid.py": "9043675b87a050225994818f78b3b3cfe4cfe417556790e8f94b1fec1a36b3f0",
     "src/j2_training.py": "95f086265fee8d3cde29b7278facc7b7fb0e31548db7ea04c0b9d2a8a9056f75",
 }
+
+# The decoupled reward retains the reviewed v1 scoring path for old checkpoints.
+NATIVE_V1_REWARD_ENTRY_HASHES = {
+    "src/j2_checkpoint.py": "824b3490f99f03f5a147a74f8de5793cbdf287df24f046e607f2296d18752589",
+    "src/j2_native_hybrid.py": "3a0b0b8de141505fcc81db58578032c9eeb0133e5892151f47ba317ad1905cb4",
+    "src/j2_native_rewards.py": "414f0cc428a3ba653dd044e8f322dde06b423970ac570c640a2f05e24ff01232",
+    "src/j2_training.py": "95f086265fee8d3cde29b7278facc7b7fb0e31548db7ea04c0b9d2a8a9056f75",
+}
+
+NATIVE_V2_REWARD_ENTRY_HASHES = {
+    "src/j2_checkpoint.py": "0d7f971e2533a44a959c0cc9d131b63025d6b32205cdf1519c325260d289cbc6",
+    "src/j2_native_hybrid.py": "7224a7e295b5f20947c8d464a11e92566b4d1525feedbc02a59c5f2d459b0161",
+    "src/j2_native_rewards.py": "d72522eb96f3420a46996362b055c3252eee41ad099d891e6c7f88168306910d",
+    "src/j2_training.py": "a058a72ae8246459471e61b108d2416557f4e4f1aae64dd050713201e72ca601",
+}

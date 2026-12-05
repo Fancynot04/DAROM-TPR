@@ -34,7 +34,7 @@ from src.j2_historical_reward import (
 )
 from src.j2_c_rewards import OPPORTUNITY, PREDICTED_OPPORTUNITY, ENVIRONMENTS as C_ENVIRONMENTS, PARAMETERS as C_REWARDS
 from src.j2_hybrid import HybridCollector, HybridDomain, HybridEnv, HybridFrame, HybridReplay
-from src.j2_native_hybrid import NativeHybridEnv, NativeHybridReplay, PARAMETERS as NATIVE_PARAMETERS
+from src.j2_native_hybrid import NativeHybridEnv, NativeHybridReplay, PARAMETERS_BY_VERSION as NATIVE_PARAMETERS
 from src.j2_native_rewards import VERSION as NATIVE_REWARD
 from src.j2_implicit_reward import IMPLICIT_REWARD_PARAMETERS, IMPLICIT_REWARD_VERSION, J2ImplicitRewardEnv
 from src.j2_nonlinear_reward import (
@@ -253,7 +253,7 @@ def _make_env(args, *, driving_evaluation=None, allow_sumo_seed_override=False):
         driving_evaluation = DrivingEvaluation(args.output / "driving", *driving)
     if parameters is not None:
         env_type = J2R0Env
-    elif getattr(args, "reward_version", None) == NATIVE_REWARD:
+    elif getattr(args, "reward_version", None) in NATIVE_PARAMETERS:
         env_type = NativeHybridEnv
     elif getattr(args, "hybrid", False):
         env_type = HybridEnv
@@ -272,32 +272,33 @@ def _make_env(args, *, driving_evaluation=None, allow_sumo_seed_override=False):
     return env_type(args.config, args.sumo_binary, args.output / "sumo", route_sha256=args.route_sha256,
                     max_active_steps=getattr(args, "max_active_steps", 2500),
                     driving_evaluation=driving_evaluation, allow_sumo_seed_override=allow_sumo_seed_override,
-                    **({"parameters": parameters} if parameters is not None else {}))
+                    **({"parameters": parameters} if parameters is not None else {}),
+                    **({"reward_version": args.reward_version} if env_type is NativeHybridEnv else {}))
 
 
 def _resolve_reward(args, checkpoint=None):
     saved = checkpoint or {}
     variant = saved.get("variant", getattr(args, "variant", None))
     args.hybrid = variant in HYBRID_VARIANTS
-    expected = NATIVE_REWARD if variant == NATIVE_HYBRID_VARIANT else PREDICTED_OPPORTUNITY
-    default = expected if args.hybrid else REWARD_VERSION
+    native = variant == NATIVE_HYBRID_VARIANT
+    default = NATIVE_REWARD if native else PREDICTED_OPPORTUNITY if args.hybrid else REWARD_VERSION
     version = getattr(args, "reward_version", None) or saved.get("reward_version", default)
     cost = getattr(args, "time_cost_per_second", None)
     saved_legal = saved.get("action_version") in (LEGAL_ACTION_VERSION, HYBRID_ACTION_VERSION)
     if getattr(args, "legal_actions", None) is None:
         args.legal_actions = args.hybrid or saved_legal
-    if args.hybrid and (version != expected or not args.legal_actions):
-        raise ValueError(f"{variant} requires {expected} and First-Legal")
-    if version == NATIVE_REWARD and variant != NATIVE_HYBRID_VARIANT:
-        raise ValueError(f"{NATIVE_REWARD} requires {NATIVE_HYBRID_VARIANT}")
-    if args.legal_actions and version not in (IMPLICIT_REWARD_VERSION, NATIVE_REWARD, *C_REWARDS):
+    if native != (version in NATIVE_PARAMETERS):
+        raise ValueError(f"C-Hybrid-Native requires one of {tuple(NATIVE_PARAMETERS)}")
+    if args.hybrid and (not args.legal_actions or (not native and version != PREDICTED_OPPORTUNITY)):
+        raise ValueError(f"{variant} requires its own reward and First-Legal")
+    if args.legal_actions and version not in (IMPLICIT_REWARD_VERSION, *NATIVE_PARAMETERS, *C_REWARDS):
         raise ValueError("First-Legal requires the Original First implicit reward")
     if getattr(args, "resume", None) and args.legal_actions != saved_legal:
         raise ValueError("Cannot resume Replay across action domains")
     args.reward_version = version
-    if version == NATIVE_REWARD:
+    if version in NATIVE_PARAMETERS:
         if cost is not None or (checkpoint and (saved.get("reward_version") != version
-                                                 or saved.get("reward_parameters") != NATIVE_PARAMETERS)):
+                                                 or saved.get("reward_parameters") != NATIVE_PARAMETERS[version])):
             raise ValueError("Incompatible C-Hybrid-Native reward configuration")
         args.r0_parameters = None
     elif version in C_REWARDS:
@@ -660,7 +661,7 @@ def main():
         command.add_argument("--route-sha256")
         command.add_argument("--reward-version", choices=(REWARD_VERSION, R0_VERSION, SPEED_STALLED_VERSION,
                                                           HISTORICAL_REWARD_VERSION, NONLINEAR_REWARD_VERSION,
-                                                          IMPLICIT_REWARD_VERSION, NATIVE_REWARD, *C_REWARDS))
+                                                          IMPLICIT_REWARD_VERSION, *NATIVE_PARAMETERS, *C_REWARDS))
         command.add_argument("--legal-actions", action=argparse.BooleanOptionalAction, default=None,
                              help="Use the zero-centered static action domain with j2_reward_implicit_v2")
         command.add_argument("--time-cost-per-second", type=float)

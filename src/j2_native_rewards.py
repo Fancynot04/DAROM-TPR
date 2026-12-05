@@ -1,13 +1,14 @@
 """Native-inspired scoring used by C-Hybrid-Native and offline rescoring."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import sqrt
 
 from src.envs.j2_native_observation import ROLES, SIDES, Status
 from src.envs.route_lane_plan import UNREACHABLE_LANE_CHANGES
 
 
-VERSION = "j2_c_hybrid_native_v1"
+LEGACY_VERSION = "j2_c_hybrid_native_v1"
+VERSION = "j2_c_hybrid_native_v2"
 
 
 @dataclass(frozen=True)
@@ -30,10 +31,13 @@ class NativeRewardSettings:
     route_speed_mps: float = 25.
     seconds_per_change: float = 4.
     route_buffer_s: float = 4.
+    route_start_offset_m: float = 0.
+    efficiency_start_m: float | None = 300.
     legacy_maneuver_weight: float = 1.
 
 
 SETTINGS = NativeRewardSettings()
+SETTINGS_BY_VERSION = {LEGACY_VERSION: replace(SETTINGS, efficiency_start_m=None), VERSION: SETTINGS}
 
 
 def clip_unit(value):
@@ -63,7 +67,19 @@ def route_budget(changes, settings=SETTINGS):
 def urgency(distance, changes, settings=SETTINGS):
     if distance is None or changes == 0:
         return 0.
-    return clip_unit(1. - distance / route_budget(changes, settings))
+    return clip_unit(1. - distance / (route_budget(changes, settings) + settings.route_start_offset_m))
+
+
+def route_and_gain(distance, changes, advantage, settings=SETTINGS):
+    """Score route preparation and the unclaimed speed advantage on separate scales."""
+    route_urgency = urgency(distance, changes, settings) if changes is not None else 0.
+    if settings.efficiency_start_m is None:
+        efficiency_urgency = route_urgency  # Historical checkpoint evaluation.
+    else:
+        efficiency_urgency = 0. if distance is None else clip_unit(1. - distance / settings.efficiency_start_m)
+    route = -settings.route_weight * route_urgency * min((changes or 0) / 2., 1.)
+    gain = -settings.gain_weight * (1. - efficiency_urgency) * clip_unit(advantage / settings.gain_scale_mps)
+    return route, gain, route_urgency, efficiency_urgency
 
 
 def lane_risk(traffic, speed, role, horizon=0., settings=SETTINGS):
@@ -96,12 +112,11 @@ def score(scene, settings=SETTINGS):
     """Score current occupancy and compare reachable lane speeds from one state."""
     current = scene.route["current"]
     n = abs(current.signed_changes)
-    u = urgency(scene.distance, n, settings) if n < UNREACHABLE_LANE_CHANGES else 0.
+    changes_remaining = n if n < UNREACHABLE_LANE_CHANGES else None
     risks = {role: max(lane_risk(scene.traffic[side], scene.speed, role, settings=settings)
                        for side in scene.occupied) for role in ROLES}
     values = dict(following=-settings.front_weight * risks["front"], rear_following=-settings.rear_weight * risks["rear"],
-                  efficiency=settings.speed_weight * min(scene.speed / settings.speed_scale_mps, 1.),
-                  speed_gain=0., route_preparation=-settings.route_weight * u * min(n / 2., 1.))
+                  efficiency=settings.speed_weight * min(scene.speed / settings.speed_scale_mps, 1.))
     expected = {}
     eligible = []
     for side in SIDES:
@@ -118,13 +133,16 @@ def score(scene, settings=SETTINGS):
                lane_risk(traffic, scene.speed, role, settings.safety_horizon_s, settings) <= 1e-9 for role in ROLES):
             eligible.append(side)
     best = None
+    advantage = 0.
     preferred = []
     if expected["current"] is not None:
         best = max(expected[side] for side in ("current", *eligible))
-        gap = best - expected["current"]
-        values["speed_gain"] = -settings.gain_weight * (1. - u) * clip_unit(gap / settings.gain_scale_mps)
+        advantage = best - expected["current"]
         preferred = [side for side in eligible if expected[side] > expected["current"] + 1e-9]
-    return values, dict(route_urgency=u, remaining_changes=n if n < UNREACHABLE_LANE_CHANGES else None,
+    route, gain, u_n, u_e = route_and_gain(scene.distance, changes_remaining, advantage, settings)
+    values.update(route_preparation=route, speed_gain=gain)
+    return values, dict(route_urgency=u_n, efficiency_urgency=u_e, remaining_changes=changes_remaining,
+                        attainable_speed_advantage_mps=advantage,
                         distance_to_final_connection_m=scene.distance, occupied=scene.occupied,
                         expected_speed_mps=expected, feasible=eligible, advantages=preferred, best_speed_mps=best,
                         unknown_occupied_roles=sum(scene.traffic[side].role(role)[1] == Status.UNKNOWN

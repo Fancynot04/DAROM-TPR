@@ -169,3 +169,69 @@ def test_native_actor_twin_q_replay_and_checkpoint_contract():
     args = SimpleNamespace(variant=NATIVE_HYBRID_VARIANT)
     _resolve_reward(args, payload)
     assert args.hybrid and args.legal_actions and args.reward_version == VERSION
+
+
+@pytest.mark.parametrize(("distance", "expected"), [(0., 1.), (150., .5), (300., 0.), (450., 0.)])
+def test_independent_efficiency_urgency(distance, expected):
+    from src.j2_native_rewards import route_and_gain
+
+    keep_route, keep_gain, keep_u, keep_e = route_and_gain(distance, 0, 8.)
+    prepare_route, prepare_gain, prepare_u, prepare_e = route_and_gain(distance, 1, 8.)
+    assert keep_u == 0. and keep_route == 0.
+    assert keep_e == prepare_e == pytest.approx(expected)
+    assert keep_gain == prepare_gain == pytest.approx(-.008 * (1. - expected))
+    assert prepare_u == pytest.approx(max(0., 1. - distance / 200.))
+    assert prepare_route == pytest.approx(-.01 * prepare_u)
+
+
+def test_exported_v1_metadata_and_route_onset_compatibility():
+    from dataclasses import replace
+
+    from src.j2_native_hybrid import PARAMETERS_BY_VERSION
+    from src.j2_native_rewards import LEGACY_VERSION, SETTINGS, SETTINGS_BY_VERSION
+
+    front = lane((Neighbor("slow", 65., 14.),))
+    near_exit = scene(distance=180., current=front)
+    before, old = score(near_exit, SETTINGS_BY_VERSION[LEGACY_VERSION])
+    after, new = score(near_exit)
+    assert old["feasible"] == new["feasible"] == ["left"]
+    assert old["efficiency_urgency"] == 0.
+    assert after["efficiency"] == before["efficiency"]
+    assert after["speed_gain"] == pytest.approx(.6 * before["speed_gain"])
+    offset = replace(SETTINGS, route_start_offset_m=100.)
+    _, test = score(near_exit, offset)
+    assert test["feasible"] == new["feasible"]  # Route shaping never widens the safety/viability screen.
+    checkpoint = evaluation_payload(J2SAC(NATIVE_HYBRID_VARIANT), {"steps": 0},
+                                    {"reward_version": LEGACY_VERSION,
+                                     "reward_parameters": PARAMETERS_BY_VERSION[LEGACY_VERSION]}, 42)
+    args = SimpleNamespace(variant=NATIVE_HYBRID_VARIANT)
+    _resolve_reward(args, checkpoint)
+    assert args.reward_version == LEGACY_VERSION
+    assert "efficiency_start_m" not in checkpoint["reward_parameters"]["native"]
+    with pytest.raises(ValueError, match="reward configuration"):
+        _resolve_reward(SimpleNamespace(variant=NATIVE_HYBRID_VARIANT, reward_version=VERSION), checkpoint)
+
+
+
+def test_v1_resume_compatibility_and_v2_reward_isolation():
+    from src.j2_checkpoint import episode_traffic, source_hashes, validate_resume
+    from src.j2_critic_compat import NATIVE_V1_REWARD_ENTRY_HASHES
+    from src.j2_native_hybrid import PARAMETERS_BY_VERSION
+    from src.j2_native_rewards import LEGACY_VERSION
+
+    trainer = J2SAC(NATIVE_HYBRID_VARIANT, J2SACConfig(replay_capacity=2, batch_size=2))
+    progress = dict(steps=1, episodes=1, warmup_steps=1, replay_size=1,
+                    next_resume_step=2, next_eval_checkpoint_step=2)
+    config = {"reward_version": LEGACY_VERSION, "reward_parameters": PARAMETERS_BY_VERSION[LEGACY_VERSION]}
+    original = evaluation_payload(trainer, progress, config, 42)
+    keys = ("variant", "critic_mode", "sac", "reward_version", "termination_version", "train_seed", "reward_parameters")
+    contract = {key: original[key] for key in keys}
+    contract.update(traffic={"strategy": "train_seed_plus_episode_index_v1", "seed": 42}, source_hashes=source_hashes())
+    saved = {**contract, "source_hashes": {**contract["source_hashes"],
+                                         **{key: digest for key, digest in NATIVE_V1_REWARD_ENTRY_HASHES.items()
+                                            if key in contract["source_hashes"]}}}
+    original.update(kind="resume", episode_boundary=True, contract=saved,
+                    next_traffic=episode_traffic(contract, 1), replay={"size": 1, "position": 1})
+    validate_resume(original, contract)
+    with pytest.raises(ValueError, match="reward_version"):
+        validate_resume(original, {**contract, "reward_version": VERSION, "reward_parameters": PARAMETERS})
